@@ -1,7 +1,7 @@
 package project.kompass.travellersTales.boss.warden
 
+import io.papermc.paper.event.entity.WardenAngerChangeEvent
 import org.bukkit.*
-import org.bukkit.block.Block
 import org.bukkit.damage.DamageType
 import org.bukkit.entity.*
 import org.bukkit.event.EventHandler
@@ -12,6 +12,7 @@ import org.bukkit.event.entity.EntityDamageByEntityEvent
 import org.bukkit.event.entity.EntityDamageEvent
 import org.bukkit.event.entity.EntityDeathEvent
 import org.bukkit.event.player.PlayerJoinEvent
+import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.event.world.EntitiesUnloadEvent
 import org.bukkit.event.world.GenericGameEvent
 import org.bukkit.inventory.ItemStack
@@ -44,6 +45,13 @@ class WardenListener(
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
+    fun onPlayerQuit(event: PlayerQuitEvent) {
+        val playerId = event.player.uniqueId
+        parasiteSpawnCooldowns.remove(playerId)
+        manager.handlePlayerQuit(playerId)
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
     fun onEntitiesUnload(event: EntitiesUnloadEvent) {
         for (entity in event.entities) {
             if (entity is Warden) {
@@ -58,13 +66,12 @@ class WardenListener(
         val entity = event.entity
         if (entity !is Warden || !manager.config.enabled) return
 
-        // 1. Prevent a Sculk Shrieker within the 32x32 area from spawning a second Warden
+        // Enforce 1-Warden-per-area lock (default 128-block radius)
         if (manager.hasActiveWardenInArea(event.location)) {
             event.isCancelled = true
             return
         }
 
-        // 2. Prevent spawning if a nearby player is within their 10-minute post-kill grace period
         if (event.spawnReason != CreatureSpawnEvent.SpawnReason.CUSTOM &&
             event.spawnReason != CreatureSpawnEvent.SpawnReason.SPAWNER_EGG &&
             event.spawnReason != CreatureSpawnEvent.SpawnReason.COMMAND
@@ -84,23 +91,56 @@ class WardenListener(
 
         Bukkit.getScheduler().runTask(plugin, Runnable {
             if (entity.isValid && !entity.isDead) {
-                manager.registerWarden(entity)
+                manager.registerWarden(entity, autoAggro = false)
             }
         })
+    }
+
+    /**
+     * Prevents newly spawned Wardens from jumping straight to ANGRY (>= 80) on a single sound
+     * or while still emerging; forces an AGITATED investigation step (65 anger) first.
+     */
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    fun onWardenAngerChange(event: WardenAngerChangeEvent) {
+        val warden = event.entity
+        val fight = manager.getFight(warden) ?: return
+        if (fight.hasEngagedTarget) return
+
+        val pose = warden.pose
+        if (pose == Pose.EMERGING || pose == Pose.DIGGING) {
+            if (event.newAnger > event.oldAnger) {
+                event.isCancelled = true
+            }
+            return
+        }
+
+        if (event.target is Player && event.oldAnger < 40 && event.newAnger >= 80) {
+            event.setNewAnger(65)
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onGameEvent(event: GenericGameEvent) {
         val gameEvent = event.event
 
-        // Case 1: Sculk Shrieker activated -> Check if triggering player has a pending despawned Warden
         if (gameEvent == GameEvent.SHRIEK) {
+            if (!manager.hasAnyOnlinePendingRespawn()) return
+
             val shriekerLoc = event.location
-            val triggeringPlayer = (event.entity as? Player)
-                ?: shriekerLoc.getNearbyPlayers(16.0)
-                    .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-                    .minByOrNull { it.location.distanceSquared(shriekerLoc) }
-                ?: return
+            val world = shriekerLoc.world ?: return
+            val triggeringPlayer = (event.entity as? Player) ?: run {
+                var nearest: Player? = null
+                var bestDistSq = 256.0 // 16^2
+                for (p in world.players) {
+                    if (p.isDead || (p.gameMode != GameMode.SURVIVAL && p.gameMode != GameMode.ADVENTURE)) continue
+                    val dSq = p.location.distanceSquared(shriekerLoc)
+                    if (dSq <= bestDistSq) {
+                        bestDistSq = dSq
+                        nearest = p
+                    }
+                }
+                nearest
+            } ?: return
 
             if (manager.hasPendingWardenRespawn(triggeringPlayer)) {
                 Bukkit.getScheduler().runTask(plugin, Runnable {
@@ -110,8 +150,8 @@ class WardenListener(
             return
         }
 
-        // Case 2: Phase 2 Sculk Parasite spawning on moving/jumping over any Sculk block
         if (gameEvent != GameEvent.STEP && gameEvent != GameEvent.HIT_GROUND) return
+        if (manager.activeFights.isEmpty()) return
 
         val player = event.entity as? Player ?: return
         if (player.gameMode != GameMode.SURVIVAL && player.gameMode != GameMode.ADVENTURE) return
@@ -121,27 +161,37 @@ class WardenListener(
         val isJumpingLand = (gameEvent == GameEvent.HIT_GROUND)
         if (!isSprintingStep && !isJumpingLand) return
 
-        if (!isTouchingSculk(player.location)) return
+        val now = System.currentTimeMillis()
+        val lastSpawn = parasiteSpawnCooldowns[player.uniqueId]
+        if (lastSpawn != null && now - lastSpawn < 1500L) return
 
         val fight = manager.findNearestPhase2Fight(player.location, 64.0) ?: return
+        if (!isTouchingSculk(player.location)) return
 
-        val now = System.currentTimeMillis()
-        val lastSpawn = parasiteSpawnCooldowns[player.uniqueId] ?: 0L
-        if (now - lastSpawn < 1500L) return
         parasiteSpawnCooldowns[player.uniqueId] = now
-
         fight.spawnSculkParasites(player.location)
     }
 
     private fun isTouchingSculk(loc: Location): Boolean {
-        val feet: Block = loc.block
-        if (feet.type in SCULK_MATERIALS) return true
-        val below: Block = loc.clone().subtract(0.0, 0.25, 0.0).block
-        if (below.type in SCULK_MATERIALS) return true
+        val world = loc.world ?: return false
+        val bx = loc.blockX
+        val by = loc.blockY
+        val bz = loc.blockZ
+        val minY = world.minHeight
+        val maxY = world.maxHeight - 1
+        val clampedY = by.coerceIn(minY, maxY)
+
+        if (world.getBlockAt(bx, clampedY, bz).type in SCULK_MATERIALS) return true
+        val belowY = (loc.y - 0.25).toInt().coerceIn(minY, maxY)
+        if (world.getBlockAt(bx, belowY, bz).type in SCULK_MATERIALS) return true
+
         for (dx in -1..1) {
+            val cx = bx + dx
             for (dz in -1..1) {
-                if (below.getRelative(dx, 0, dz).type in SCULK_MATERIALS ||
-                    feet.getRelative(dx, 0, dz).type in SCULK_MATERIALS
+                val cz = bz + dz
+                if (!world.isChunkLoaded(cx shr 4, cz shr 4)) continue
+                if (world.getBlockAt(cx, belowY, cz).type in SCULK_MATERIALS ||
+                    world.getBlockAt(cx, clampedY, cz).type in SCULK_MATERIALS
                 ) {
                     return true
                 }
@@ -162,24 +212,25 @@ class WardenListener(
                 return
             }
 
-            fight.lastCombatTimestamp = System.currentTimeMillis()
             val damager = event.damager
+            val attackingPlayer = (damager as? Player) ?: ((damager as? Projectile)?.shooter as? Player)
+            if (attackingPlayer != null) {
+                fight.markTargetEngaged()
+            }
+            fight.lastCombatTimestamp = System.currentTimeMillis()
 
-            // Phase 3 Heartbeat Parry Counter Check (ticks 50..65)
             if (fight.parryWindow) {
                 val isCritArrow = damager is AbstractArrow && damager.isCritical
                 val isCritMelee = damager is Player && event.isCritical
 
                 if (isCritArrow || isCritMelee) {
                     event.damage = 0.0
-                    val player = (damager as? Player) ?: ((damager as? AbstractArrow)?.shooter as? Player)
-                    fight.triggerParryCounter(player)
+                    fight.triggerParryCounter(attackingPlayer)
                     if (damager is AbstractArrow) damager.remove()
                     return
                 }
             }
 
-            // Immune to all arrow projectiles outside of the Parry Counter window
             if (damager is AbstractArrow) {
                 event.isCancelled = true
                 damagedWarden.world.playSound(
@@ -201,9 +252,11 @@ class WardenListener(
                 event.isCancelled = true
                 return
             }
+            if (event.entity is Player) {
+                fight.markTargetEngaged()
+            }
             fight.lastCombatTimestamp = System.currentTimeMillis()
 
-            // Guard with !fight.isFiringExtendedBoom to prevent recursive SONIC_BOOM StackOverflowError!
             if (event.damageSource.damageType == DamageType.SONIC_BOOM && !fight.isFiringExtendedBoom) {
                 val targetLoc = (event.entity as? LivingEntity)?.eyeLocation ?: event.entity.location
                 fight.fireExtendedSonicBoomRay(targetLoc, includePrimaryTargetDamage = false)
@@ -222,23 +275,26 @@ class WardenListener(
             return
         }
 
-        // Intercept lethal damage to play the Final Breath Roar & Soul Explosion animation
+        val byEntity = event as? EntityDamageByEntityEvent
+        val damager = byEntity?.damager
+        val attackingPlayer = (damager as? Player) ?: ((damager as? Projectile)?.shooter as? Player)
+        if (attackingPlayer != null) {
+            fight.markTargetEngaged()
+        }
+
         if (warden.health - event.finalDamage <= 0.0) {
             event.damage = 0.0
-            val killer: Player? = when (val damager = (event as? EntityDamageByEntityEvent)?.damager) {
-                is Player -> damager
-                is Projectile -> damager.shooter as? Player
-                else -> warden.killer
-            }
-            fight.triggerFinalBreathDeath(killer)
+            fight.triggerFinalBreathDeath(attackingPlayer ?: warden.killer)
             return
         }
 
-        Bukkit.getScheduler().runTask(plugin, Runnable {
-            if (warden.isValid && !warden.isDead && !fight.isDying) {
-                fight.checkPhaseTransitions()
-            }
-        })
+        if (fight.currentPhase < 3) {
+            Bukkit.getScheduler().runTask(plugin, Runnable {
+                if (warden.isValid && !warden.isDead && !fight.isDying) {
+                    fight.checkPhaseTransitions()
+                }
+            })
+        }
     }
 
     @EventHandler(priority = EventPriority.NORMAL)
@@ -252,7 +308,12 @@ class WardenListener(
             val participants = HashSet<Player>()
             warden.killer?.let { participants.add(it) }
             fight.summonerId?.let { id -> Bukkit.getPlayer(id)?.let { participants.add(it) } }
-            participants.addAll(warden.location.getNearbyPlayers(64.0))
+            val wLoc = warden.location
+            for (p in warden.world.players) {
+                if (p.location.distanceSquared(wLoc) <= 4096.0) {
+                    participants.add(p)
+                }
+            }
             participants.forEach { manager.applyGracePeriod(it) }
 
             event.drops.clear()
@@ -261,7 +322,7 @@ class WardenListener(
             event.drops.add(ItemStack(Material.ECHO_SHARD, 2))
 
             event.droppedExp = 0
-            ExperienceUtil.spawnLevelOrbs(warden.location.add(0.0, 0.5, 0.0), manager.config.expLevelsDropped, orbCount = 20)
+            ExperienceUtil.spawnLevelOrbs(wLoc.clone().add(0.0, 0.5, 0.0), manager.config.expLevelsDropped, orbCount = 20)
         } else {
             event.drops.clear()
             event.droppedExp = 0

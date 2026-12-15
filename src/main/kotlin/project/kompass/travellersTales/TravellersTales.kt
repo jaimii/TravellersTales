@@ -2,7 +2,8 @@ package project.kompass.travellersTales
 
 import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents
 import org.bukkit.Bukkit
-import org.bukkit.entity.Wither
+import org.bukkit.entity.*
+import org.bukkit.persistence.PersistentDataType
 import org.bukkit.plugin.java.JavaPlugin
 import project.kompass.travellersTales.boss.bar.BossBarManager
 import project.kompass.travellersTales.boss.cube.CubeBossListener
@@ -81,7 +82,7 @@ class TravellersTales : JavaPlugin() {
         wardenManager = WardenManager(this)
         server.pluginManager.registerEvents(WardenListener(this, wardenManager), this)
 
-        // 5. The Traveller Mini-Boss module
+        // 5. The Traveller Mini-Boss module (Mannequin Doppelgänger + SkinsRestorer hook)
         travellerManager = TravellerManager(this)
         travellerManager.init()
         server.pluginManager.registerEvents(TravellerListener(travellerManager), this)
@@ -112,7 +113,24 @@ class TravellersTales : JavaPlugin() {
             )
         }
 
-        // Clean up any stray Withers if the server/plugin was reloaded mid-fight
+        // 11. Clean up any stray Withers, orphaned Mannequins/temp entities, and stale teams from a crash/reload
+        cleanupOrphansOnStartup()
+    }
+
+    fun reloadAllConfigs() {
+        reloadConfig()
+        weaponResistanceListener.reloadConfig()
+        witherManager.reloadConfig()
+        dragonManager.reloadConfig()
+        wardenManager.reloadConfig()
+        travellerManager.reloadConfig()
+        giantManager.reloadConfig()
+        dreadnoughtManager.reloadConfig()
+        cubeBossManager.reloadConfig()
+        herobrineManager.reloadConfig()
+    }
+
+    private fun cleanupOrphansOnStartup() {
         Bukkit.getWorlds().forEach { world ->
             val strayWithers = world.getEntitiesByClass(Wither::class.java)
             if (strayWithers.isNotEmpty()) {
@@ -122,6 +140,54 @@ class TravellersTales : JavaPlugin() {
                 strayWithers.forEach { it.remove() }
                 witherManager.runFixRoutine()
             }
+
+            // Purge any orphaned non-restorable Herobrine, Steve, or Traveller mannequins left behind by a crash/restart
+            for (mannequin in world.getEntitiesByClass(Mannequin::class.java)) {
+                val pdc = mannequin.persistentDataContainer
+                val mobId = pdc.get(MobKeys.MOB_ID, PersistentDataType.STRING)
+                if (mobId == "herobrine" ||
+                    mobId == "the_traveller" ||
+                    pdc.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)
+                ) {
+                    if (herobrineManager.getFight(mannequin) == null &&
+                        herobrineManager.getFightBySteve(mannequin) == null &&
+                        travellerManager.getFight(mannequin) == null
+                    ) {
+                        mannequin.remove()
+                    }
+                }
+            }
+
+            // Purge any orphaned temp/projectile boss entities
+            for (ent in world.getEntitiesByClasses(
+                ArmorStand::class.java,
+                BlockDisplay::class.java,
+                Silverfish::class.java,
+                Trident::class.java,
+                WitherSkull::class.java,
+                WindCharge::class.java,
+                ItemDisplay::class.java,
+                Phantom::class.java
+            )) {
+                val pdc = ent.persistentDataContainer
+                if (pdc.has(MobKeys.WITHER_TEMP_ENTITY, PersistentDataType.BYTE) ||
+                    pdc.has(MobKeys.WARDEN_TEMP_ENTITY, PersistentDataType.BYTE) ||
+                    pdc.has(MobKeys.TRAVELLER_PROJECTILE, PersistentDataType.BYTE) ||
+                    pdc.has(MobKeys.HEROBRINE_TRIDENT, PersistentDataType.BYTE) ||
+                    pdc.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)
+                ) {
+                    ent.remove()
+                }
+            }
+        }
+
+        // Remove stale dynamic scoreboard teams from previous sessions
+        val sb = Bukkit.getScoreboardManager().mainScoreboard
+        sb.teams.toList().forEach { team ->
+            val n = team.name
+            if (n.startsWith("Trav_") || n.startsWith("Warden_") || n.startsWith("HB_") || n.startsWith("HBS_")) {
+                team.unregister()
+            }
         }
     }
 
@@ -129,7 +195,7 @@ class TravellersTales : JavaPlugin() {
         if (::witherManager.isInitialized) witherManager.runFixRoutine()
         if (::dragonManager.isInitialized) dragonManager.runFixRoutine()
         if (::wardenManager.isInitialized) wardenManager.runFixRoutine()
-        if (::travellerManager.isInitialized) travellerManager.runFixRoutine()
+        if (::travellerManager.isInitialized) travellerManager.shutdown()
         if (::giantManager.isInitialized) giantManager.runFixRoutine()
         if (::dreadnoughtManager.isInitialized) dreadnoughtManager.runFixRoutine()
         if (::cubeBossManager.isInitialized) cubeBossManager.runFixRoutine()

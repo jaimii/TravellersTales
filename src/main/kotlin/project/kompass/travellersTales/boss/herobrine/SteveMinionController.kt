@@ -1,5 +1,7 @@
 package project.kompass.travellersTales.boss.herobrine
 
+import io.papermc.paper.datacomponent.item.ResolvableProfile
+import net.kyori.adventure.key.Key
 import org.bukkit.*
 import org.bukkit.attribute.Attribute
 import org.bukkit.damage.DamageSource
@@ -7,11 +9,12 @@ import org.bukkit.damage.DamageType
 import org.bukkit.enchantments.Enchantment
 import org.bukkit.entity.AbstractArrow
 import org.bukkit.entity.Arrow
+import org.bukkit.entity.LivingEntity
 import org.bukkit.entity.Mannequin
-import org.bukkit.entity.Player
 import org.bukkit.event.entity.CreatureSpawnEvent
 import org.bukkit.inventory.ItemStack
 import org.bukkit.persistence.PersistentDataType
+import org.bukkit.profile.PlayerTextures
 import org.bukkit.util.Vector
 import project.kompass.travellersTales.registry.MobKeys
 import java.util.UUID
@@ -45,7 +48,7 @@ class SteveMinionController(
         return false
     }
 
-    fun tick(target: Player) {
+    fun tick(target: LivingEntity) {
         if (!ensureLiveMannequin() || mannequin.isDead) return
         if (isStunned()) {
             mannequin.world.spawnParticle(
@@ -132,12 +135,16 @@ class SteveMinionController(
         @Suppress("UnstableApiUsage")
         fun spawnSteve(location: Location, isArcher: Boolean, phaseTier: Int = 1): SteveMinionController {
             val world = location.world
+            val steveProfile = ResolvableProfile.resolvableProfile()
+                .skinPatch { patch ->
+                    patch.body(Key.key("minecraft", "entity/player/wide/steve"))
+                    patch.model(PlayerTextures.SkinModel.CLASSIC)
+                }
+                .build()
+
             val mannequin = world.spawn(location, Mannequin::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM) { m ->
                 m.persistentDataContainer.set(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE, 1)
-                m.profile = io.papermc.paper.datacomponent.item.ResolvableProfile.resolvableProfile()
-                    .uuid(UUID.randomUUID())
-                    .name("Steve")
-                    .build()
+                m.profile = steveProfile
 
                 // No display name or description above Steve minions
                 m.customName(null)

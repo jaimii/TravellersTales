@@ -29,7 +29,6 @@ class DreadnoughtManager(private val plugin: TravellersTales) {
     )
 
     init {
-        // Re-attach any existing Dreadnought Golems in loaded worlds on startup/reload
         Bukkit.getScheduler().runTask(plugin, Runnable {
             for (world in Bukkit.getWorlds()) {
                 for (golem in world.getEntitiesByClass(IronGolem::class.java)) {
@@ -42,7 +41,6 @@ class DreadnoughtManager(private val plugin: TravellersTales) {
     }
 
     fun reloadConfig() {
-        plugin.reloadConfig()
         config = DreadnoughtConfig.load(plugin.config)
         activeFights.values.forEach { fight ->
             fight.config = config
@@ -55,15 +53,10 @@ class DreadnoughtManager(private val plugin: TravellersTales) {
         return mobId == "dreadnought_golem"
     }
 
-    /**
-     * Re-binds a Dreadnought Golem when its chunk reloads, or restores its ActiveDreadnoughtFight
-     * if it was loaded from disk without an active fight in memory.
-     */
     fun rebindOrRestoreGolem(golem: IronGolem): ActiveDreadnoughtFight? {
         if (!golem.isValid || golem.isDead) return null
 
         val existing = activeFights[golem.uniqueId]
-        // If it was unloaded mid-death-animation (or saved at <= 1 HP while marked invulnerable), finish removing it cleanly
         if ((existing != null && existing.isDying) || (golem.isMarkedInvulnerable && golem.health <= 1.0)) {
             val dropLoc = golem.location.add(0.0, 1.2, 0.0)
             golem.world.dropItemNaturally(dropLoc, ItemStack(Material.BEACON, 1)) { item ->

@@ -1,10 +1,12 @@
 package project.kompass.travellersTales.boss.dragon
 
 import org.bukkit.Bukkit
+import org.bukkit.Material
 import org.bukkit.Particle
 import org.bukkit.Sound
 import org.bukkit.SoundCategory
 import org.bukkit.World
+import org.bukkit.boss.DragonBattle
 import org.bukkit.entity.AbstractArrow
 import org.bukkit.entity.AreaEffectCloud
 import org.bukkit.entity.ComplexEntityPart
@@ -16,7 +18,9 @@ import org.bukkit.entity.Projectile
 import org.bukkit.event.EventHandler
 import org.bukkit.event.EventPriority
 import org.bukkit.event.Listener
+import org.bukkit.event.block.Action
 import org.bukkit.event.entity.CreatureSpawnEvent
+import org.bukkit.event.entity.EnderDragonChangePhaseEvent
 import org.bukkit.event.entity.EntityDamageByEntityEvent
 import org.bukkit.event.entity.EntityDamageEvent
 import org.bukkit.event.entity.EntityDeathEvent
@@ -24,6 +28,8 @@ import org.bukkit.event.entity.EntitySpawnEvent
 import org.bukkit.event.entity.ProjectileHitEvent
 import org.bukkit.event.entity.ProjectileLaunchEvent
 import org.bukkit.event.player.PlayerChangedWorldEvent
+import org.bukkit.event.player.PlayerInteractEvent
+import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.event.world.EntitiesLoadEvent
 import org.bukkit.persistence.PersistentDataType
 import project.kompass.travellersTales.TravellersTales
@@ -38,6 +44,11 @@ class DragonListener(
 ) : Listener {
 
     private val lastHitTimestampByEntity = HashMap<UUID, Long>()
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    fun onPlayerQuit(event: PlayerQuitEvent) {
+        lastHitTimestampByEntity.remove(event.player.uniqueId)
+    }
 
     @EventHandler(priority = EventPriority.MONITOR)
     fun onEntitiesLoad(event: EntitiesLoadEvent) {
@@ -63,11 +74,27 @@ class DragonListener(
         }, 2L)
     }
 
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    fun onEndCrystalPlaceForRespawn(event: PlayerInteractEvent) {
+        if (event.action != Action.RIGHT_CLICK_BLOCK) return
+        if (event.item?.type != Material.END_CRYSTAL) return
+        val block = event.clickedBlock ?: return
+        val world = block.world
+        if (world.environment != World.Environment.THE_END) return
+        if (block.type != Material.BEDROCK && block.type != Material.OBSIDIAN) return
+
+        Bukkit.getScheduler().runTaskLater(plugin, Runnable {
+            val battle = world.enderDragonBattle ?: return@Runnable
+            if (battle.respawnPhase != DragonBattle.RespawnPhase.NONE) {
+                manager.startRespawnCinematic(world)
+            }
+        }, 2L)
+    }
+
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onDragonSpawn(event: CreatureSpawnEvent) {
         val entity = event.entity
         if (entity is EnderDragon && entity.world.environment == World.Environment.THE_END) {
-            // Never register Decoy Mirror Dragons as the main boss fight!
             if (entity.persistentDataContainer.has(MobKeys.WITHER_TEMP_ENTITY, PersistentDataType.BYTE)) {
                 return
             }
@@ -80,10 +107,22 @@ class DragonListener(
         }
     }
 
-    /**
-     * Blocks the Ender Dragon from shooting its weak vanilla base DragonFireball
-     * so it strictly follows our custom deterministic Attack Cycle!
-     */
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    fun onDragonPhaseChange(event: EnderDragonChangePhaseEvent) {
+        val dragon = event.entity
+        if (!manager.isRealDragon(dragon)) return
+        val fight = manager.activeFight ?: return
+        if (fight.dragonId != dragon.uniqueId || fight.hasDied) return
+
+        if (event.newPhase == EnderDragon.Phase.FLY_TO_PORTAL ||
+            event.newPhase == EnderDragon.Phase.LAND_ON_PORTAL ||
+            event.newPhase == EnderDragon.Phase.STRAFING ||
+            event.newPhase == EnderDragon.Phase.CHARGE_PLAYER
+        ) {
+            event.isCancelled = true
+        }
+    }
+
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onVanillaDragonFireballLaunch(event: ProjectileLaunchEvent) {
         val fireball = event.entity as? DragonFireball ?: return
@@ -102,11 +141,6 @@ class DragonListener(
         }
     }
 
-    /**
-     * Handles arrow hits on the Ender Dragon (or its ComplexEntityPart wings/body):
-     * - In Phase 6 (Totem Climax): Dragon is 100% IMMUNE to arrows (players must levitate up and melee hit!).
-     * - In Phases 1..5 during HOVER or Perched states: Applies consistent arrow damage so arrows don't bounce off.
-     */
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onProjectileHitDragon(event: ProjectileHitEvent) {
         val projectile = event.entity
@@ -121,7 +155,6 @@ class DragonListener(
         if (!manager.isRealDragon(hitDragon)) return
         val fight = manager.rebindOrRestoreDragon(hitDragon) ?: return
 
-        // Phase 6 (Totem Climax): Dragon is 100% immune to arrows and projectiles!
         if (fight.inTotemClimax) {
             event.isCancelled = true
             hitDragon.world.playSound(projectile.location, Sound.ITEM_SHIELD_BLOCK, SoundCategory.HOSTILE, 2.0f, 0.8f)
@@ -173,6 +206,11 @@ class DragonListener(
         if (!manager.isRealDragon(dragon)) return
         val fight = manager.rebindOrRestoreDragon(dragon) ?: return
 
+        if (fight.isTotemAscending) {
+            event.isCancelled = true
+            return
+        }
+
         val byEntity = event as? EntityDamageByEntityEvent
         if (byEntity != null) {
             val damager = byEntity.damager
@@ -184,7 +222,6 @@ class DragonListener(
                 return
             }
 
-            // Phase 6 (Totem Climax): Block any projectile damage that reaches EntityDamageByEntityEvent
             if (fight.inTotemClimax && damager is Projectile) {
                 event.isCancelled = true
                 return
@@ -237,10 +274,12 @@ class DragonListener(
         }
     }
 
-    @EventHandler(priority = EventPriority.NORMAL)
+    @EventHandler(priority = EventPriority.NORMAL, ignoreCancelled = true)
     fun onCrystalBreak(event: EntityDamageEvent) {
         val crystal = event.entity as? EnderCrystal ?: return
         if (crystal.world.environment != World.Environment.THE_END) return
+        val battle = crystal.world.enderDragonBattle
+        if (battle != null && battle.respawnPhase != DragonBattle.RespawnPhase.NONE) return
 
         Bukkit.getScheduler().runTask(plugin, Runnable {
             val remaining = crystal.world.getEntitiesByClass(EnderCrystal::class.java).count { it.isValid && !it.isDead }
@@ -270,7 +309,12 @@ class DragonListener(
 
             val participants = HashSet<Player>()
             event.entity.killer?.let { participants.add(it) }
-            participants.addAll(event.entity.location.getNearbyPlayers(128.0))
+            val dLoc = event.entity.location
+            for (p in event.entity.world.players) {
+                if (p.location.distanceSquared(dLoc) <= 16384.0) {
+                    participants.add(p)
+                }
+            }
             participants.forEach { BossKillTracker.recordBossKill(it, "ender_dragon") }
 
             fight.onDeath(event.entity.killer)

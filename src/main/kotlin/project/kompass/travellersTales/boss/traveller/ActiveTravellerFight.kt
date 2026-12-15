@@ -11,7 +11,6 @@ import org.bukkit.damage.DamageSource
 import org.bukkit.damage.DamageType
 import org.bukkit.entity.*
 import org.bukkit.event.entity.CreatureSpawnEvent
-import org.bukkit.inventory.EquipmentSlot
 import org.bukkit.inventory.ItemStack
 import org.bukkit.inventory.meta.ArmorMeta
 import org.bukkit.inventory.meta.trim.ArmorTrim
@@ -24,9 +23,13 @@ import org.bukkit.scheduler.BukkitTask
 import org.bukkit.scoreboard.Team
 import org.bukkit.util.Vector
 import project.kompass.travellersTales.TravellersTales
+import project.kompass.travellersTales.boss.herobrine.HerobrinePacketController
 import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.mm
 import java.util.UUID
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -34,20 +37,33 @@ import kotlin.random.Random
 
 class ActiveTravellerFight(
     private val plugin: TravellersTales,
-    var entity: WitherSkeleton,
+    var entity: Mannequin,
     var config: TravellerConfig,
-    val huntedPlayerId: UUID? = null
+    val huntedPlayerId: UUID? = null,
+    val profileUuid: UUID = UUID.randomUUID()
 ) {
     val travellerId: UUID = entity.uniqueId
     val world: World = entity.world
-    private val tasks = mutableListOf<BukkitTask>()
+    private val tasks = HashSet<BukkitTask>()
     private var travellerTeam: Team? = null
     private val spawnOrigin: Location = entity.location.clone()
     private val spawnTimestampMillis: Long = System.currentTimeMillis()
+    private var isCleanedUp: Boolean = false
 
-    // Neutral / Stalking state
+    // Neutral / Stalking & Combat state
     var isProvoked: Boolean = false
         private set
+    private var currentCombatTarget: LivingEntity? = null
+    private var cachedFallbackPlayer: Player? = null
+    private var targetScanCooldownTicks: Int = 0
+    private var meleeCooldownTicks: Int = 0
+    private var lastSentHeadYaw: Float = Float.NaN
+    private var lastSentHeadPitch: Float = Float.NaN
+
+    // Cached DamageSources (rebuilt only on entity rebind)
+    private var meleeDamageSource: DamageSource = buildDamageSource(DamageType.MOB_ATTACK)
+    private var swirlDamageSource: DamageSource = buildDamageSource(DamageType.MAGIC)
+    private var skullDamageSource: DamageSource = buildDamageSource(DamageType.WITHER_SKULL)
 
     // Gilded Abyss & Crimson Banner Particle Palette
     private val goldColor = Color.fromRGB(229, 193, 88)
@@ -58,11 +74,6 @@ class ActiveTravellerFight(
     private val riftTransition = Particle.DustTransition(crimsonColor, goldColor, 1.8f)
 
     private var orbitAngle: Double = 0.0
-
-    // Pathfinding throttle state
-    private var pathfindingCooldownTicks: Int = 0
-    private var combatPathCooldownTicks: Int = 0
-    private var lastStalkTargetLoc: Location? = null
 
     // Shield State Tracking
     var shieldDisabledUntilTick: Int = 0
@@ -76,16 +87,35 @@ class ActiveTravellerFight(
     private var isTeleporting: Boolean = false
     private var isSpinning: Boolean = false
 
+    private fun buildDamageSource(type: DamageType): DamageSource =
+        DamageSource.builder(type)
+            .withCausingEntity(entity)
+            .withDirectEntity(entity)
+            .build()
+
     fun isShieldActive(): Boolean = Bukkit.getCurrentTick() >= shieldDisabledUntilTick
 
     fun disableShield(ticks: Int) {
         shieldDisabledUntilTick = Bukkit.getCurrentTick() + ticks
     }
 
-    fun rebindEntity(loaded: WitherSkeleton) {
+    fun rebindEntity(loaded: Mannequin) {
         this.entity = loaded
+        meleeDamageSource = buildDamageSource(DamageType.MOB_ATTACK)
+        swirlDamageSource = buildDamageSource(DamageType.MAGIC)
+        skullDamageSource = buildDamageSource(DamageType.WITHER_SKULL)
         travellerTeam?.addEntity(loaded)
         plugin.bossBarManager.rebindEntity(loaded)
+    }
+
+    fun applyDoppelgangerSkin(playerName: String, texture: String, signature: String?) {
+        if (isCleanedUp || !entity.isValid || entity.health <= 0.0) return
+        entity.profile = TravellerSkinUtil.createDoppelgangerProfile(
+            profileUuid = profileUuid,
+            playerName = playerName,
+            texture = texture,
+            signature = signature
+        )
     }
 
     fun start() {
@@ -112,10 +142,11 @@ class ActiveTravellerFight(
         entity.persistentDataContainer.set(MobKeys.MOB_ID, PersistentDataType.STRING, "the_traveller")
         entity.customName(config.displayName.mm())
         entity.isCustomNameVisible = true
+        entity.description = null
+        entity.isImmovable = false
+        entity.setGravity(true)
 
-        // Despawnable when chunk unloads (treated as player escaped -> spawns next night!)
         entity.isPersistent = false
-        entity.removeWhenFarAway = true
         entity.isGlowing = true
 
         entity.getAttribute(Attribute.MAX_HEALTH)?.baseValue = config.maxHealth
@@ -124,6 +155,8 @@ class ActiveTravellerFight(
         entity.getAttribute(Attribute.ATTACK_DAMAGE)?.baseValue = 12.0
         entity.getAttribute(Attribute.FOLLOW_RANGE)?.baseValue = config.followRange // 64.0
         entity.getAttribute(Attribute.KNOCKBACK_RESISTANCE)?.baseValue = 0.6
+        entity.getAttribute(Attribute.SAFE_FALL_DISTANCE)?.baseValue = 100.0
+        entity.getAttribute(Attribute.FALL_DAMAGE_MULTIPLIER)?.baseValue = 0.0
     }
 
     private fun equipWayfinderNetheriteAndShield() {
@@ -141,8 +174,6 @@ class ActiveTravellerFight(
         eq.setBoots(wayfinderPiece(Material.NETHERITE_BOOTS))
         eq.setItemInMainHand(ItemStack(Material.MACE))
         eq.setItemInOffHand(createTravellerBannerShield())
-
-        EquipmentSlot.entries.forEach { slot -> eq.setDropChance(slot, 0f) }
     }
 
     private fun createTravellerBannerShield(): ItemStack {
@@ -175,27 +206,34 @@ class ActiveTravellerFight(
     }
 
     private fun scheduleCoreLoops() {
-        // 2-Tick Loop: Ambient particles, Stalking positioning (unprovoked), or Combat Pursuit (provoked)
-        runTimer(2L, 2L) {
-            if (!entity.isValid || entity.isDead) return@runTimer
-            tickCircularAmbientParticles()
+        // 1-Tick Loop: Smooth Mannequin Stalking (unprovoked) or Combat Pursuit & Mace Melee (provoked)
+        runTimer(1L, 1L) {
+            if (isCleanedUp || !entity.isValid || entity.health <= 0.0) return@runTimer
+            if (meleeCooldownTicks > 0) meleeCooldownTicks--
+            if (targetScanCooldownTicks > 0) targetScanCooldownTicks--
+            if (isTeleporting || isSpinning) return@runTimer
 
             if (!isProvoked) {
-                entity.target = null
-                val player = resolveHuntedPlayer() ?: resolveNearestSurvivalPlayer() ?: return@runTimer
+                val player = resolveHuntedPlayer() ?: resolveNearestSurvivalPlayerCached() ?: return@runTimer
                 faceTarget(player.eyeLocation)
                 tickStalkingMovement(player)
             } else {
                 val target = resolveCombatTarget() ?: return@runTimer
-                tickCombatPursuit(target)
+                tickCombatPursuitAndMelee(target)
             }
+        }
+
+        // 2-Tick Loop: Circular Ambient Wayfinder & Crimson Aura Particles
+        runTimer(2L, 2L) {
+            if (isCleanedUp || !entity.isValid || entity.health <= 0.0) return@runTimer
+            tickCircularAmbientParticles()
         }
 
         // 10-Tick (0.5s) Combat Skill & Chunk-Unload / Escape Detection Loop
         runTimer(10L, 10L) {
-            if (entity.isDead) return@runTimer
+            if (isCleanedUp) return@runTimer
+            if (entity.isValid && entity.health <= 0.0) return@runTimer
 
-            // If The Traveller's chunk unloaded (!entity.isValid), treat as player escaped -> spawns next night!
             if (!entity.isValid || checkHuntedPlayerEscaped()) {
                 plugin.travellerManager.handlePlayerEscaped(this)
                 return@runTimer
@@ -207,28 +245,25 @@ class ActiveTravellerFight(
             if (!isProvoked) return@runTimer
 
             val target = resolveCombatTarget() ?: return@runTimer
-            entity.target = target
+            currentCombatTarget = target
 
             if (isTeleporting || isSpinning) return@runTimer
 
             val now = System.currentTimeMillis()
             val distSq = entity.location.distanceSquared(target.location)
 
-            // 1. Shield Bash if shield is disabled and target is within 6 blocks
             if (!isShieldActive() && distSq <= 36.0 && (now - lastShieldBashMillis) >= config.shieldBashCooldownMillis) {
                 performShieldBash(target)
                 return@runTimer
             }
 
-            // 2. Swirl Mace Attack within 7 blocks
             if (distSq <= 49.0 && (now - lastSwirlMillis) >= config.swirlAttackCooldownMillis) {
                 lastSwirlMillis = now
                 triggerSwirlMaceAttack(target)
                 return@runTimer
             }
 
-            // 3. Homing Wither Skull Shower within 35 blocks
-            if (distSq in 9.0..1225.0 && (now - lastSkullBarrageMillis) >= config.skullBarrageCooldownMillis) {
+            if (distSq >= 9.0 && distSq <= 1225.0 && (now - lastSkullBarrageMillis) >= config.skullBarrageCooldownMillis) {
                 lastSkullBarrageMillis = now
                 triggerHomingWitherSkullShower(target)
             }
@@ -236,7 +271,7 @@ class ActiveTravellerFight(
 
         // 160-Tick (8s) Audible Enderman Stare Loop
         runTimer(160L, 160L) {
-            if (!entity.isValid || entity.isDead) return@runTimer
+            if (isCleanedUp || !entity.isValid || entity.health <= 0.0) return@runTimer
             if (Random.nextDouble() <= 0.65) {
                 world.playSound(entity.location, Sound.ENTITY_ENDERMAN_STARE, SoundCategory.HOSTILE, 2.0f, 0.6f)
             }
@@ -244,65 +279,73 @@ class ActiveTravellerFight(
     }
 
     // ========================================================================
-    // STALKING, PROVOCATION & ACTIVE COMBAT PURSUIT
+    // STALKING, PROVOCATION & ACTIVE COMBAT PURSUIT (ZERO-ALLOCATION MATH)
     // ========================================================================
 
     private fun tickStalkingMovement(player: Player) {
-        val dist = entity.location.distance(player.location)
-
-        if (pathfindingCooldownTicks > 0) {
-            pathfindingCooldownTicks--
-            val lastLoc = lastStalkTargetLoc
-            if (lastLoc == null || player.location.distanceSquared(lastLoc) > 16.0) {
-                pathfindingCooldownTicks = 0
-            } else {
-                return
-            }
-        }
-
-        pathfindingCooldownTicks = 15
-        lastStalkTargetLoc = player.location.clone()
+        val mLoc = entity.location
+        val pLoc = player.location
+        val dx = pLoc.x - mLoc.x
+        val dz = pLoc.z - mLoc.z
+        val distSq = dx * dx + dz * dz
+        if (distSq < 1e-4) return
 
         when {
-            dist < 11.0 -> {
-                val backDir = entity.location.toVector().subtract(player.location.toVector()).setY(0.0)
-                if (backDir.lengthSquared() > 1e-4) backDir.normalize()
-                val backLoc = entity.location.clone().add(backDir.multiply(4.0))
-                entity.pathfinder.moveTo(backLoc, 0.85)
+            distSq < 121.0 -> { // Closer than 11 blocks -> back away eerily
+                val invDist = -1.0 / sqrt(distSq)
+                applyHorizontalStep(mLoc, dx * invDist, dz * invDist, 0.22)
             }
-            dist > 18.0 -> {
-                entity.pathfinder.moveTo(player.location, 0.95)
+            distSq > 324.0 -> { // Further than 18 blocks -> creep closer
+                val invDist = 1.0 / sqrt(distSq)
+                applyHorizontalStep(mLoc, dx * invDist, dz * invDist, 0.26)
             }
             else -> {
-                entity.pathfinder.stopPathfinding()
+                val curY = entity.velocity.y
+                entity.velocity = Vector(0.0, if (curY > 0.0) 0.0 else curY, 0.0)
             }
         }
     }
 
-    private fun tickCombatPursuit(target: LivingEntity) {
-        entity.target = target
-        if (isSpinning) return
+    private fun tickCombatPursuitAndMelee(target: LivingEntity) {
+        currentCombatTarget = target
+        faceTarget(target.eyeLocation)
 
-        val distSq = entity.location.distanceSquared(target.location)
-        if (distSq <= 6.25) {
-            faceTarget(target.eyeLocation)
+        val mLoc = entity.location
+        val tLoc = target.location
+        val dx = tLoc.x - mLoc.x
+        val dz = tLoc.z - mLoc.z
+        val distSq = dx * dx + dz * dz
+
+        if (distSq > 5.5) {
+            val invDist = 1.0 / sqrt(distSq)
+            applyHorizontalStep(mLoc, dx * invDist, dz * invDist, config.movementSpeed.coerceAtLeast(0.28))
         }
 
-        if (combatPathCooldownTicks > 0) {
-            combatPathCooldownTicks--
-            return
+        if (distSq <= 9.0 && abs(tLoc.y - mLoc.y) <= 2.5 && meleeCooldownTicks <= 0) {
+            meleeCooldownTicks = 18
+            entity.swingMainHand()
+            target.damage(12.0, meleeDamageSource)
+            onMeleeAttack(target)
         }
-        combatPathCooldownTicks = 6
+    }
 
-        if (distSq > 3.0) {
-            entity.pathfinder.moveTo(target, 1.15)
+    private fun applyHorizontalStep(currentLoc: Location, dirX: Double, dirZ: Double, speed: Double) {
+        val aheadX = (currentLoc.x + dirX).toInt()
+        val aheadY = currentLoc.blockY
+        val aheadZ = (currentLoc.z + dirZ).toInt()
+        val jumpY = if (entity.isOnGround && world.isChunkLoaded(aheadX shr 4, aheadZ shr 4)) {
+            val aheadBlock = world.getBlockAt(aheadX, aheadY, aheadZ)
+            val aboveBlock = world.getBlockAt(aheadX, (aheadY + 1).coerceAtMost(world.maxHeight - 1), aheadZ)
+            if (aheadBlock.type.isSolid && aboveBlock.isPassable) 0.42 else entity.velocity.y
+        } else {
+            entity.velocity.y
         }
+        entity.velocity = Vector(dirX * speed, jumpY, dirZ * speed)
     }
 
     fun provoke(attacker: LivingEntity?) {
         if (isProvoked) return
         isProvoked = true
-        combatPathCooldownTicks = 0
 
         world.playSound(entity.location, Sound.ENTITY_ENDERMAN_SCREAM, SoundCategory.HOSTILE, 2.5f, 0.65f)
         world.playSound(entity.location, Sound.BLOCK_BELL_RESONATE, SoundCategory.HOSTILE, 2.0f, 0.6f)
@@ -313,10 +356,10 @@ class ActiveTravellerFight(
             riftTransition
         )
 
-        val target = attacker ?: resolveHuntedPlayer() ?: resolveNearestSurvivalPlayer()
+        val target = attacker ?: resolveHuntedPlayer() ?: resolveNearestSurvivalPlayerCached()
         if (target != null) {
-            entity.target = target
-            entity.pathfinder.moveTo(target, 1.15)
+            currentCombatTarget = target
+            faceTarget(target.eyeLocation)
             if (target is Player) {
                 target.sendActionBar("<bold><red>The Traveller has been provoked!</red></bold>".mm())
             }
@@ -344,40 +387,41 @@ class ActiveTravellerFight(
     }
 
     private fun tickCircularAmbientParticles() {
-        orbitAngle = (orbitAngle + 0.14) % (2.0 * Math.PI)
+        orbitAngle = (orbitAngle + 0.14) % (2.0 * PI)
         val baseLoc = entity.location
+        val bx = baseLoc.x
+        val by = baseLoc.y
+        val bz = baseLoc.z
+        val scratch = baseLoc.clone()
 
-        // Ground Wayfinder Circle
         val groundRadius = 1.65
-        val groundY = 0.15
+        val groundY = by + 0.15
         for (i in 0 until 12) {
-            val theta = orbitAngle + (i * Math.PI / 6.0)
-            val pt = baseLoc.clone().add(cos(theta) * groundRadius, groundY, sin(theta) * groundRadius)
+            val theta = orbitAngle + (i * PI / 6.0)
+            scratch.set(bx + cos(theta) * groundRadius, groundY, bz + sin(theta) * groundRadius)
             val transition = if (i % 2 == 0) gildedTransition else crimsonTransition
-            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 1, 0.0, 0.0, 0.0, 0.0, transition)
+            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratch, 1, 0.0, 0.0, 0.0, 0.0, transition)
         }
         for (node in 0..1) {
-            val nodeAngle = orbitAngle + (node * Math.PI)
-            val nodeLoc = baseLoc.clone().add(cos(nodeAngle) * groundRadius, groundY + 0.05, sin(nodeAngle) * groundRadius)
-            world.spawnParticle(Particle.SOUL_FIRE_FLAME, nodeLoc, 1, 0.02, 0.02, 0.02, 0.0)
+            val nodeAngle = orbitAngle + (node * PI)
+            scratch.set(bx + cos(nodeAngle) * groundRadius, groundY + 0.05, bz + sin(nodeAngle) * groundRadius)
+            world.spawnParticle(Particle.SOUL_FIRE_FLAME, scratch, 1, 0.02, 0.02, 0.02, 0.0)
         }
 
-        // Counter-Rotating Oscillating Torso Ring
         val midRadius = 1.1
-        val midY = 1.15 + sin(orbitAngle * 2.0) * 0.35
+        val midY = by + 1.15 + sin(orbitAngle * 2.0) * 0.35
         for (i in 0 until 8) {
-            val theta = -orbitAngle * 1.5 + (i * Math.PI / 4.0)
-            val pt = baseLoc.clone().add(cos(theta) * midRadius, midY, sin(theta) * midRadius)
-            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 1, 0.0, 0.0, 0.0, 0.0, gildedTransition)
+            val theta = -orbitAngle * 1.5 + (i * PI / 4.0)
+            scratch.set(bx + cos(theta) * midRadius, midY, bz + sin(theta) * midRadius)
+            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratch, 1, 0.0, 0.0, 0.0, 0.0, gildedTransition)
         }
 
-        // Crimson-Black Crown Halo
         val haloRadius = 0.55
-        val haloY = 2.65
+        val haloY = by + 2.35
         for (i in 0 until 6) {
-            val theta = (orbitAngle * 2.0) + (i * Math.PI / 3.0)
-            val pt = baseLoc.clone().add(cos(theta) * haloRadius, haloY, sin(theta) * haloRadius)
-            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 1, 0.0, 0.0, 0.0, 0.0, crimsonTransition)
+            val theta = (orbitAngle * 2.0) + (i * PI / 3.0)
+            scratch.set(bx + cos(theta) * haloRadius, haloY, bz + sin(theta) * haloRadius)
+            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratch, 1, 0.0, 0.0, 0.0, 0.0, crimsonTransition)
         }
     }
 
@@ -427,7 +471,7 @@ class ActiveTravellerFight(
         world.playSound(entity.location, Sound.ENTITY_ENDERMAN_HURT, SoundCategory.HOSTILE, 1.8f, 0.65f)
 
         val target = attacker ?: resolveCombatTarget() ?: return
-        entity.target = target
+        currentCombatTarget = target
 
         if (!isShieldActive() && entity.location.distanceSquared(target.location) <= 25.0) {
             val now = System.currentTimeMillis()
@@ -510,8 +554,8 @@ class ActiveTravellerFight(
                 world.playSound(dest, Sound.ITEM_TRIDENT_RIPTIDE_3, SoundCategory.HOSTILE, 1.5f, 1.6f)
 
                 if (currentTarget != null) {
-                    entity.target = currentTarget
-                    entity.pathfinder.moveTo(currentTarget, 1.15)
+                    currentCombatTarget = currentTarget
+                    faceTarget(currentTarget.eyeLocation)
                 }
 
                 listOf(2L, 5L).forEach { postDelay ->
@@ -550,11 +594,13 @@ class ActiveTravellerFight(
             spinTask = runTimer(1L, 1L) {
                 spinTick++
                 if (!entity.isValid || spinTick > 10) {
-                    spinTask?.cancel()
+                    cancelTask(spinTask)
                     return@runTimer
                 }
 
-                entity.setRotation(entity.yaw + 60f, entity.pitch)
+                val newYaw = entity.yaw + 60f
+                entity.setRotation(newYaw, entity.pitch)
+                broadcastHeadRotationNearby(newYaw, entity.pitch)
                 if (spinTick % 2 == 0) {
                     entity.swingMainHand()
                 }
@@ -576,20 +622,15 @@ class ActiveTravellerFight(
                 world.playSound(center, Sound.ENTITY_PLAYER_ATTACK_SWEEP, SoundCategory.HOSTILE, 2.0f, 0.7f)
 
                 for (i in 0 until 8) {
-                    val angle = 2.0 * Math.PI * i / 8.0
+                    val angle = 2.0 * PI * i / 8.0
                     val ringPt = center.clone().add(cos(angle) * 2.2, 0.0, sin(angle) * 2.2)
                     world.spawnParticle(Particle.SWEEP_ATTACK, ringPt, 3, 0.3, 0.1, 0.3, 0.0)
                     world.spawnParticle(Particle.DUST_COLOR_TRANSITION, ringPt, 10, 0.3, 0.2, 0.3, 0.0, riftTransition)
                 }
 
-                val pierceSource = DamageSource.builder(DamageType.MAGIC)
-                    .withCausingEntity(entity)
-                    .withDirectEntity(entity)
-                    .build()
-
                 entity.location.getNearbyLivingEntities(4.0).forEach { victim ->
                     if (victim == entity) return@forEach
-                    victim.damage(8.0, pierceSource)
+                    victim.damage(8.0, swirlDamageSource)
                     val pushDir = victim.location.toVector().subtract(entity.location.toVector()).setY(0.0)
                     if (pushDir.lengthSquared() > 1e-4) pushDir.normalize() else pushDir.setX(1.0)
                     victim.velocity = pushDir.multiply(1.4).setY(0.65)
@@ -602,7 +643,7 @@ class ActiveTravellerFight(
         world.playSound(entity.location, Sound.ENTITY_ENDERMAN_SCREAM, SoundCategory.HOSTILE, 1.6f, 0.75f)
         for (i in 0 until 3) {
             runLater(i * 10L) {
-                if (!entity.isValid || entity.isDead) return@runLater
+                if (!entity.isValid || entity.health <= 0.0) return@runLater
                 val currentTarget = if (primaryTarget.isValid && !primaryTarget.isDead) {
                     primaryTarget
                 } else {
@@ -615,9 +656,10 @@ class ActiveTravellerFight(
     }
 
     private fun spawnHomingWitherSkull(target: LivingEntity) {
-        val spawnLoc = entity.eyeLocation.clone().add(entity.location.direction.normalize().multiply(0.8))
+        val eye = entity.location.add(0.0, 1.62, 0.0)
         val initialDir = target.location.clone().add(0.0, 1.1, 0.0)
-            .toVector().subtract(spawnLoc.toVector()).normalize()
+            .toVector().subtract(eye.toVector()).normalize()
+        val spawnLoc = eye.clone().add(initialDir.clone().multiply(0.8))
 
         world.playSound(spawnLoc, Sound.ENTITY_WITHER_SHOOT, SoundCategory.HOSTILE, 1.8f, 0.75f)
         world.playSound(spawnLoc, Sound.ENTITY_BLAZE_SHOOT, SoundCategory.HOSTILE, 1.8f, 1.0f)
@@ -632,38 +674,47 @@ class ActiveTravellerFight(
         var homingTask: BukkitTask? = null
         homingTask = runTimer(1L, 1L) {
             ticks++
-            if (!skull.isValid || skull.isDead || !target.isValid || target.isDead ||
+            if (isCleanedUp || !skull.isValid || skull.isDead || !target.isValid || target.isDead ||
                 ticks > 80 || skull.location.distanceSquared(spawnLoc) > 1600.0
             ) {
                 if (skull.isValid) {
                     detonateHomingSkull(skull.location)
                     skull.remove()
                 }
-                homingTask?.cancel()
+                cancelTask(homingTask)
                 return@runTimer
             }
 
-            val targetPos = target.location.clone().add(0.0, 1.1, 0.0).toVector()
-            val desiredDir = targetPos.subtract(skull.location.toVector())
-            if (desiredDir.lengthSquared() > 1e-4) {
-                desiredDir.normalize()
+            val sLoc = skull.location
+            val tLoc = target.location
+            val dx = tLoc.x - sLoc.x
+            val dy = (tLoc.y + 1.1) - sLoc.y
+            val dz = tLoc.z - sLoc.z
+            val desiredLenSq = dx * dx + dy * dy + dz * dz
+            if (desiredLenSq > 1e-4) {
+                val invLen = 1.0 / sqrt(desiredLenSq)
+                val desiredDir = Vector(dx * invLen, dy * invLen, dz * invLen)
                 val currentVel = skull.velocity
                 val currentDir = if (currentVel.lengthSquared() > 1e-4) currentVel.normalize() else desiredDir
                 val steered = currentDir.multiply(0.65).add(desiredDir.multiply(0.35)).normalize()
                 skull.velocity = steered.multiply(0.9)
             }
 
-            val sLoc = skull.location
             world.spawnParticle(Particle.DUST_COLOR_TRANSITION, sLoc, 4, 0.15, 0.15, 0.15, 0.0, riftTransition)
             world.spawnParticle(Particle.SOUL_FIRE_FLAME, sLoc, 3, 0.15, 0.15, 0.15, 0.02)
             world.spawnParticle(Particle.SMOKE, sLoc, 2, 0.1, 0.1, 0.1, 0.01)
 
-            val hitEntity = sLoc.getNearbyLivingEntities(1.5).any { it != entity }
-            val hitBlock = !sLoc.block.isPassable
+            val chunkLoaded = world.isChunkLoaded(sLoc.blockX shr 4, sLoc.blockZ shr 4)
+            val hitBlock = !chunkLoaded || !sLoc.block.isPassable
+            val hitPlayer = world.players.any { !it.isDead && it.location.distanceSquared(sLoc) <= 2.25 }
+            val hitEntity = hitPlayer ||
+                    (target !is Player && desiredLenSq <= 2.25) ||
+                    (ticks % 2 == 0 && sLoc.getNearbyLivingEntities(1.5).any { it != entity })
+
             if (hitEntity || hitBlock) {
                 detonateHomingSkull(sLoc)
                 skull.remove()
-                homingTask?.cancel()
+                cancelTask(homingTask)
             }
         }
     }
@@ -674,14 +725,9 @@ class ActiveTravellerFight(
         world.spawnParticle(Particle.SOUL_FIRE_FLAME, loc, 25, 0.3, 0.3, 0.3, 0.12)
         world.spawnParticle(Particle.DUST_COLOR_TRANSITION, loc, 35, 0.6, 0.6, 0.6, 0.05, riftTransition)
 
-        val magicSource = DamageSource.builder(DamageType.WITHER_SKULL)
-            .withCausingEntity(entity)
-            .withDirectEntity(entity)
-            .build()
-
         loc.getNearbyLivingEntities(2.5).forEach { victim ->
             if (victim == entity) return@forEach
-            victim.damage(8.0, magicSource)
+            victim.damage(8.0, skullDamageSource)
             victim.fireTicks = 60
             victim.addPotionEffect(PotionEffect(PotionEffectType.WITHER, 80, 0, false, true, true))
         }
@@ -709,14 +755,15 @@ class ActiveTravellerFight(
     }
 
     fun forceCleanup(killEntity: Boolean) {
+        isCleanedUp = true
         cancelAllTasks()
         plugin.bossBarManager.unregisterById(travellerId)
         travellerTeam?.unregister()
         travellerTeam = null
 
-        world.entities.forEach { ent ->
-            if (ent.persistentDataContainer.has(MobKeys.TRAVELLER_PROJECTILE, PersistentDataType.BYTE)) {
-                ent.remove()
+        for (skull in world.getEntitiesByClass(WitherSkull::class.java)) {
+            if (skull.persistentDataContainer.has(MobKeys.TRAVELLER_PROJECTILE, PersistentDataType.BYTE)) {
+                skull.remove()
             }
         }
 
@@ -724,7 +771,7 @@ class ActiveTravellerFight(
             if (entity.isValid) {
                 entity.remove()
             } else {
-                (Bukkit.getEntity(travellerId) as? WitherSkeleton)?.remove()
+                (Bukkit.getEntity(travellerId) as? Mannequin)?.remove()
             }
         }
     }
@@ -737,14 +784,36 @@ class ActiveTravellerFight(
         ) p else null
     }
 
-    private fun resolveNearestSurvivalPlayer(): Player? {
-        return entity.location.getNearbyPlayers(config.followRange)
-            .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-            .minByOrNull { it.location.distanceSquared(entity.location) }
+    private fun resolveNearestSurvivalPlayerCached(): Player? {
+        val cached = cachedFallbackPlayer
+        if (cached != null && cached.isOnline && !cached.isDead && cached.world == world &&
+            (cached.gameMode == GameMode.SURVIVAL || cached.gameMode == GameMode.ADVENTURE) &&
+            targetScanCooldownTicks > 0
+        ) {
+            return cached
+        }
+        if (targetScanCooldownTicks > 0) return null
+
+        targetScanCooldownTicks = 10
+        val eLoc = entity.location
+        val followSq = config.followRange * config.followRange
+        var nearest: Player? = null
+        var bestDistSq = followSq
+
+        for (p in world.players) {
+            if (p.isDead || (p.gameMode != GameMode.SURVIVAL && p.gameMode != GameMode.ADVENTURE)) continue
+            val dSq = p.location.distanceSquared(eLoc)
+            if (dSq <= bestDistSq) {
+                bestDistSq = dSq
+                nearest = p
+            }
+        }
+        cachedFallbackPlayer = nearest
+        return nearest
     }
 
     private fun resolveCombatTarget(): LivingEntity? {
-        val current = entity.target
+        val current = currentCombatTarget
         if (current != null && current.isValid && !current.isDead && current.world == world) {
             if (current !is Player || (current.gameMode == GameMode.SURVIVAL || current.gameMode == GameMode.ADVENTURE)) {
                 return current
@@ -752,41 +821,70 @@ class ActiveTravellerFight(
         }
         val hunted = resolveHuntedPlayer()
         if (hunted != null) return hunted
-        return resolveNearestSurvivalPlayer()
+        return resolveNearestSurvivalPlayerCached()
     }
 
-    private fun faceTarget(targetLocation: Location) {
-        val dir = targetLocation.toVector().subtract(entity.eyeLocation.toVector())
-        if (dir.lengthSquared() > 1e-4) {
-            val rot = entity.location.setDirection(dir)
-            entity.setRotation(rot.yaw, rot.pitch.coerceIn(-30f, 30f))
+    private fun faceTarget(targetEyeLocation: Location) {
+        val eLoc = entity.location
+        val dx = targetEyeLocation.x - eLoc.x
+        val dy = targetEyeLocation.y - (eLoc.y + 1.62)
+        val dz = targetEyeLocation.z - eLoc.z
+        val horizSq = dx * dx + dz * dz
+        if (horizSq + dy * dy < 1e-4) return
+
+        val yaw = Math.toDegrees(atan2(-dx, dz)).toFloat()
+        val pitch = Math.toDegrees(-atan2(dy, sqrt(horizSq))).toFloat().coerceIn(-45f, 45f)
+        entity.setRotation(yaw, pitch)
+
+        if (lastSentHeadYaw.isNaN() || abs(yaw - lastSentHeadYaw) >= 0.5f || abs(pitch - lastSentHeadPitch) >= 0.5f) {
+            lastSentHeadYaw = yaw
+            lastSentHeadPitch = pitch
+            broadcastHeadRotationNearby(yaw, pitch)
+        }
+    }
+
+    private fun broadcastHeadRotationNearby(yaw: Float, pitch: Float) {
+        val eLoc = entity.location
+        val viewers = world.players.filter { it.location.distanceSquared(eLoc) <= 4096.0 } // 64^2
+        if (viewers.isNotEmpty()) {
+            HerobrinePacketController.broadcastHeadRotation(entity.entityId, viewers, yaw, pitch)
         }
     }
 
     private fun spawnParticleSphere(center: Location, radius: Double, points: Int) {
-        val goldenAngle = Math.PI * (3.0 - sqrt(5.0))
+        val goldenAngle = PI * (3.0 - sqrt(5.0))
+        val scratch = center.clone()
+        val cx = center.x
+        val cy = center.y
+        val cz = center.z
         for (i in 0 until points) {
             val y = 1.0 - (i / (points - 1).toDouble()) * 2.0
             val r = sqrt(1.0 - y * y)
             val theta = goldenAngle * i
-            val x = cos(theta) * r * radius
-            val z = sin(theta) * r * radius
-            val pLoc = center.clone().add(x, y * radius, z)
-            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pLoc, 1, 0.0, 0.0, 0.0, 0.0, riftTransition)
+            scratch.set(cx + cos(theta) * r * radius, cy + y * radius, cz + sin(theta) * r * radius)
+            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratch, 1, 0.0, 0.0, 0.0, 0.0, riftTransition)
         }
     }
 
     private fun findTeleportSpotAround(targetLoc: Location, spreadRadius: Double): Location {
+        val minY = world.minHeight + 1
+        val maxY = world.maxHeight - 2
+
         repeat(12) {
-            val angle = Random.nextDouble(0.0, 2.0 * Math.PI)
+            val angle = Random.nextDouble(0.0, 2.0 * PI)
             val r = Random.nextDouble(2.0, spreadRadius)
-            val dx = cos(angle) * r
-            val dz = sin(angle) * r
-            val candidate = targetLoc.clone().add(dx, 0.0, dz)
+            val bx = (targetLoc.x + cos(angle) * r).toInt()
+            val bz = (targetLoc.z + sin(angle) * r).toInt()
+            if (!world.isChunkLoaded(bx shr 4, bz shr 4)) return@repeat
+
+            val baseY = targetLoc.blockY
             for (dy in 2 downTo -3) {
-                val check = candidate.clone().add(0.0, dy.toDouble(), 0.0)
-                val ground = check.clone().add(0.0, -1.0, 0.0).block
-                if (ground.type.isSolid && !ground.isLiquid && check.block.isPassable && check.clone().add(0.0, 1.0, 0.0).block.isPassable) {
+                val y = (baseY + dy).coerceIn(minY, maxY)
+                val ground = world.getBlockAt(bx, y - 1, bz)
+                val feet = world.getBlockAt(bx, y, bz)
+                val head = world.getBlockAt(bx, y + 1, bz)
+                if (ground.type.isSolid && !ground.isLiquid && feet.isPassable && head.isPassable) {
+                    val check = Location(world, bx + 0.5, y.toDouble(), bz + 0.5)
                     val dir = targetLoc.toVector().subtract(check.toVector())
                     if (dir.lengthSquared() > 1e-4) check.setDirection(dir)
                     return check
@@ -797,7 +895,14 @@ class ActiveTravellerFight(
     }
 
     private fun runLater(delay: Long, action: () -> Unit): BukkitTask {
-        val task = Bukkit.getScheduler().runTaskLater(plugin, Runnable(action), delay)
+        lateinit var task: BukkitTask
+        task = Bukkit.getScheduler().runTaskLater(plugin, Runnable {
+            try {
+                if (!isCleanedUp) action()
+            } finally {
+                tasks.remove(task)
+            }
+        }, delay)
         tasks.add(task)
         return task
     }
@@ -808,8 +913,14 @@ class ActiveTravellerFight(
         return task
     }
 
+    private fun cancelTask(task: BukkitTask?) {
+        if (task == null) return
+        task.cancel()
+        tasks.remove(task)
+    }
+
     private fun cancelAllTasks() {
-        tasks.forEach { it.cancel() }
+        tasks.toList().forEach { it.cancel() }
         tasks.clear()
     }
 }

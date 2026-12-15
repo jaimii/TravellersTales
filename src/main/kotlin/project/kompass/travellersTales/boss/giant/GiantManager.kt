@@ -2,6 +2,7 @@ package project.kompass.travellersTales.boss.giant
 
 import org.bukkit.*
 import org.bukkit.configuration.file.YamlConfiguration
+import org.bukkit.entity.Entity
 import org.bukkit.entity.EntityType
 import org.bukkit.entity.Giant
 import org.bukkit.entity.Player
@@ -13,6 +14,7 @@ import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.BiomeValidator
 import java.io.File
 import java.util.UUID
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
@@ -42,7 +44,6 @@ class GiantManager(private val plugin: TravellersTales) {
     }
 
     fun reloadConfig() {
-        plugin.reloadConfig()
         config = GiantConfig.load(plugin.config)
         activeFights.values.forEach { fight ->
             fight.config = config
@@ -131,10 +132,6 @@ class GiantManager(private val plugin: TravellersTales) {
         }
     }
 
-    /**
-     * When the Giant's chunk unloads, despawn the Giant cleanly and reset the hunted player's
-     * timer back to its original 3-day cooldown so it does NOT spawn again the next night.
-     */
     fun handleGiantChunkUnloaded(fight: ActiveGiantFight) {
         if (fight.isDying) return
         activeFights.remove(fight.giant.uniqueId)
@@ -172,7 +169,6 @@ class GiantManager(private val plugin: TravellersTales) {
                     continue
                 }
 
-                // Mutual Exclusion & 3-Day Deferral Check
                 if (plugin.travellerManager.isDeferredByRecentBoss(player)) {
                     continue
                 }
@@ -204,9 +200,11 @@ class GiantManager(private val plugin: TravellersTales) {
 
     fun findSmartGiantSpawnLocation(playerLoc: Location): Location? {
         val world = playerLoc.world ?: return null
+        val minY = world.minHeight + 1
+        val maxY = world.maxHeight - 13
 
         repeat(24) {
-            val angle = Random.nextDouble(0.0, 2.0 * Math.PI)
+            val angle = Random.nextDouble(0.0, 2.0 * PI)
             val dist = Random.nextDouble(32.0, 48.0)
             val x = (playerLoc.x + cos(angle) * dist).toInt()
             val z = (playerLoc.z + sin(angle) * dist).toInt()
@@ -215,17 +213,24 @@ class GiantManager(private val plugin: TravellersTales) {
                 return@repeat
             }
 
-            val y = world.getHighestBlockYAt(x, z) + 1
+            // Ensure the entire 7x7 Giant footprint sits in already-loaded chunks
+            if (!areGiantChunksLoaded(world, x, z)) {
+                return@repeat
+            }
+
+            val highestY = world.getHighestBlockYAt(x, z)
+            val y = (highestY + 1).coerceIn(minY, maxY)
             val candidate = Location(world, x + 0.5, y.toDouble(), z + 0.5)
 
             if (!BiomeValidator.isValidGiantBiome(candidate)) {
                 return@repeat
             }
 
-            val isOutside = candidate.block.lightFromSky >= 10 && y >= world.getHighestBlockYAt(x, z)
-            val isDark = candidate.block.lightFromBlocks <= 7
+            val spawnBlock = world.getBlockAt(x, y, z)
+            val isOutside = spawnBlock.lightFromSky >= 10 && y >= highestY
+            val isDark = spawnBlock.lightFromBlocks <= 7
 
-            if (isOutside && isDark && hasGiantClearance(candidate)) {
+            if (isOutside && isDark && hasGiantClearance(world, x, y, z)) {
                 val dir = playerLoc.toVector().subtract(candidate.toVector()).setY(0.0)
                 if (dir.lengthSquared() > 1e-4) candidate.setDirection(dir)
                 return candidate
@@ -234,31 +239,47 @@ class GiantManager(private val plugin: TravellersTales) {
         return null
     }
 
-    private fun hasGiantClearance(loc: Location): Boolean {
-        val center = loc.block
+    private fun areGiantChunksLoaded(world: World, centerX: Int, centerZ: Int): Boolean {
+        val minChunkX = (centerX - 3) shr 4
+        val maxChunkX = (centerX + 3) shr 4
+        val minChunkZ = (centerZ - 3) shr 4
+        val maxChunkZ = (centerZ + 3) shr 4
+        for (cx in minChunkX..maxChunkX) {
+            for (cz in minChunkZ..maxChunkZ) {
+                if (!world.isChunkLoaded(cx, cz)) return false
+            }
+        }
+        return true
+    }
 
-        val baseBlock = center.getRelative(0, -1, 0)
+    private fun hasGiantClearance(world: World, cx: Int, cy: Int, cz: Int): Boolean {
+        val baseBlock = world.getBlockAt(cx, cy - 1, cz)
         if (!baseBlock.type.isSolid || baseBlock.isLiquid) return false
-        val groundCorners = listOf(
-            center.getRelative(-3, -1, -3), center.getRelative(3, -1, -3),
-            center.getRelative(-3, -1, 3), center.getRelative(3, -1, 3)
+
+        val groundCorners = arrayOf(
+            world.getBlockAt(cx - 3, cy - 1, cz - 3),
+            world.getBlockAt(cx + 3, cy - 1, cz - 3),
+            world.getBlockAt(cx - 3, cy - 1, cz + 3),
+            world.getBlockAt(cx + 3, cy - 1, cz + 3)
         )
         if (groundCorners.any { !it.type.isSolid || it.isLiquid }) return false
 
-        val perimeterCorners = listOf(
-            center.getRelative(-3, 0, -3), center.getRelative(3, 0, -3),
-            center.getRelative(-3, 0, 3), center.getRelative(3, 0, 3),
-            center.getRelative(-3, 12, -3), center.getRelative(3, 12, -3),
-            center.getRelative(-3, 12, 3), center.getRelative(3, 12, 3)
+        val perimeterCorners = arrayOf(
+            world.getBlockAt(cx - 3, cy, cz - 3), world.getBlockAt(cx + 3, cy, cz - 3),
+            world.getBlockAt(cx - 3, cy, cz + 3), world.getBlockAt(cx + 3, cy, cz + 3),
+            world.getBlockAt(cx - 3, cy + 12, cz - 3), world.getBlockAt(cx + 3, cy + 12, cz - 3),
+            world.getBlockAt(cx - 3, cy + 12, cz + 3), world.getBlockAt(cx + 3, cy + 12, cz + 3)
         )
         if (perimeterCorners.any { it.isLiquid || (it.type.isSolid && !Tag.LEAVES.isTagged(it.type)) }) {
             return false
         }
 
         for (x in -3..3) {
+            val bx = cx + x
             for (z in -3..3) {
+                val bz = cz + z
                 for (y in 0..12) {
-                    val b = center.getRelative(x, y, z)
+                    val b = world.getBlockAt(bx, cy + y, bz)
                     if (b.isLiquid) return false
                     if (b.type.isSolid && !Tag.LEAVES.isTagged(b.type)) {
                         return false
@@ -288,7 +309,7 @@ class GiantManager(private val plugin: TravellersTales) {
         applyThreeDayCooldown(deadPlayer)
     }
 
-    fun getFight(entity: org.bukkit.entity.Entity): ActiveGiantFight? = activeFights[entity.uniqueId]
+    fun getFight(entity: Entity): ActiveGiantFight? = activeFights[entity.uniqueId]
 
     fun getFightHuntingPlayer(playerId: UUID): ActiveGiantFight? =
         activeFights.values.firstOrNull { it.huntedPlayerId == playerId }

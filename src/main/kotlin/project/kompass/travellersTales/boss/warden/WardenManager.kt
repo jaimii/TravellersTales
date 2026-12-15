@@ -20,9 +20,9 @@ class WardenManager(private val plugin: TravellersTales) {
 
     val activeFights = HashMap<UUID, ActiveWardenFight>()
     private val offlinePendingRespawns = HashSet<UUID>()
+    private val onlinePendingRespawnIds = HashSet<UUID>()
 
     fun reloadConfig() {
-        plugin.reloadConfig()
         config = WardenConfig.load(plugin.config)
         activeFights.values.forEach { fight ->
             fight.config = config
@@ -31,18 +31,20 @@ class WardenManager(private val plugin: TravellersTales) {
     }
 
     fun hasActiveWardenInArea(loc: Location): Boolean {
+        val world = loc.world ?: return false
         val r = config.shriekerSpawnLockRadius
-        return activeFights.values.any { fight ->
+        for (fight in activeFights.values) {
+            if (fight.world != world) continue
             val w = fight.warden
-            w.isValid && !w.isDead && w.world == loc.world &&
-                    abs(w.location.x - loc.x) <= r &&
-                    abs(w.location.z - loc.z) <= r
+            if (!w.isValid || w.health <= 0.0) continue
+            val wLoc = w.location
+            if (abs(wLoc.x - loc.x) <= r && abs(wLoc.z - loc.z) <= r) {
+                return true
+            }
         }
+        return false
     }
 
-    /**
-     * Summons The Warden via command (/tt summon warden) and plays its 60-tick sculk-emerging intro animation.
-     */
     fun summonWardenWithIntro(location: Location, summoner: Player? = null): ActiveWardenFight? {
         val world = location.world ?: return null
         val warden = world.spawn(location, Warden::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM) { w ->
@@ -65,47 +67,62 @@ class WardenManager(private val plugin: TravellersTales) {
             world.spawnParticle(Particle.SCULK_CHARGE_POP, location.clone().add(0.0, 0.5, 0.0), 8, 0.5, 0.3, 0.5, 0.02)
         }, 0L, 2L)
 
-        return registerWarden(warden, summonerId = summoner?.uniqueId, playEmergeIntro = true)
+        // Command-summoned Warden immediately engages the summoner
+        return registerWarden(warden, summonerId = summoner?.uniqueId, autoAggro = true)
     }
-
-    // ========================================================================
-    // PER-PLAYER PENDING WARDEN TRACKING (CHUNK UNLOAD -> 1-SHRIEKER RESPAWN)
-    // ========================================================================
 
     fun markPendingWardenRespawn(playerId: UUID) {
         val player = Bukkit.getPlayer(playerId)
         if (player != null) {
             player.persistentDataContainer.set(MobKeys.WARDEN_PENDING_RESPAWN, PersistentDataType.BYTE, 1)
+            onlinePendingRespawnIds.add(playerId)
         } else {
             offlinePendingRespawns.add(playerId)
         }
     }
 
     fun syncOfflinePendingRespawn(player: Player) {
-        if (offlinePendingRespawns.remove(player.uniqueId)) {
+        val id = player.uniqueId
+        if (offlinePendingRespawns.remove(id)) {
             player.persistentDataContainer.set(MobKeys.WARDEN_PENDING_RESPAWN, PersistentDataType.BYTE, 1)
+            onlinePendingRespawnIds.add(id)
+        } else if (player.persistentDataContainer.has(MobKeys.WARDEN_PENDING_RESPAWN, PersistentDataType.BYTE)) {
+            onlinePendingRespawnIds.add(id)
         }
     }
 
+    fun handlePlayerQuit(playerId: UUID) {
+        onlinePendingRespawnIds.remove(playerId)
+    }
+
+    fun hasAnyOnlinePendingRespawn(): Boolean = onlinePendingRespawnIds.isNotEmpty()
+
     fun hasPendingWardenRespawn(player: Player): Boolean {
-        return player.persistentDataContainer.has(MobKeys.WARDEN_PENDING_RESPAWN, PersistentDataType.BYTE) ||
-                player.uniqueId in offlinePendingRespawns
+        val id = player.uniqueId
+        return id in onlinePendingRespawnIds ||
+                id in offlinePendingRespawns ||
+                player.persistentDataContainer.has(MobKeys.WARDEN_PENDING_RESPAWN, PersistentDataType.BYTE)
     }
 
     fun clearPendingWardenRespawn(player: Player) {
+        val id = player.uniqueId
         player.persistentDataContainer.remove(MobKeys.WARDEN_PENDING_RESPAWN)
-        offlinePendingRespawns.remove(player.uniqueId)
+        onlinePendingRespawnIds.remove(id)
+        offlinePendingRespawns.remove(id)
     }
 
     fun handleWardenChunkUnloaded(fight: ActiveWardenFight) {
         if (fight.isDying) return
         activeFights.remove(fight.warden.uniqueId)
 
-        fight.summonerId?.let { summonerUuid ->
-            markPendingWardenRespawn(summonerUuid)
-            Bukkit.getPlayer(summonerUuid)?.sendActionBar(
-                "<bold><#00A8FF>[The Warden]</#00A8FF></bold> <gray>The Warden retreated into the deep dark... It awaits your next shriek.</gray>".mm()
-            )
+        // Only mark a 1-shrieker pending respawn if the Warden had actually engaged in combat
+        if (fight.hasEngagedTarget) {
+            fight.summonerId?.let { summonerUuid ->
+                markPendingWardenRespawn(summonerUuid)
+                Bukkit.getPlayer(summonerUuid)?.sendActionBar(
+                    "<bold><#00A8FF>[The Warden]</#00A8FF></bold> <gray>The Warden retreated into the deep dark... It awaits your next shriek.</gray>".mm()
+                )
+            }
         }
 
         fight.forceCleanup(killWarden = true)
@@ -127,13 +144,17 @@ class WardenManager(private val plugin: TravellersTales) {
 
         world.playSound(spawnLoc, Sound.ENTITY_WARDEN_EMERGE, SoundCategory.HOSTILE, 4.0f, 1.0f)
         player.sendActionBar(
-            "<bold><#00A8FF>[The Warden]</#00A8FF></bold> <aqua>The Warden has emerged anew at full strength!</aqua>".mm()
+            "<bold><#00A8FF>[The Warden]</#00A8FF></bold> <aqua>The Warden has emerged anew!</aqua>".mm()
         )
 
-        return registerWarden(warden, summonerId = player.uniqueId, playEmergeIntro = true)
+        // Shrieker-spawned Warden starts in vanilla search/sniff mode rather than auto-targeting
+        return registerWarden(warden, summonerId = player.uniqueId, autoAggro = false)
     }
 
     private fun findSafeSpotNearShrieker(shriekerLoc: Location, playerLoc: Location): Location {
+        val world = shriekerLoc.world ?: return shriekerLoc.clone().add(0.5, 1.0, 0.5)
+        val minY = world.minHeight + 1
+        val maxY = world.maxHeight - 2
         val offsets = listOf(
             Vector(1.5, 0.0, 0.0), Vector(-1.5, 0.0, 0.0),
             Vector(0.0, 0.0, 1.5), Vector(0.0, 0.0, -1.5),
@@ -141,11 +162,20 @@ class WardenManager(private val plugin: TravellersTales) {
             Vector(0.0, 1.0, 0.0)
         )
         for (offset in offsets) {
-            val candidate = shriekerLoc.clone().add(0.5, 0.0, 0.5).add(offset)
+            val cx = shriekerLoc.x + 0.5 + offset.x
+            val cy = shriekerLoc.blockY + offset.y.toInt()
+            val cz = shriekerLoc.z + 0.5 + offset.z
+            val bx = cx.toInt()
+            val bz = cz.toInt()
+            if (!world.isChunkLoaded(bx shr 4, bz shr 4)) continue
+
             for (dy in 2 downTo -2) {
-                val check = candidate.clone().add(0.0, dy.toDouble(), 0.0)
-                val ground = check.clone().add(0.0, -1.0, 0.0).block
-                if (ground.type.isSolid && check.block.isPassable && check.clone().add(0.0, 1.0, 0.0).block.isPassable) {
+                val y = (cy + dy).coerceIn(minY, maxY)
+                val ground = world.getBlockAt(bx, y - 1, bz)
+                val feet = world.getBlockAt(bx, y, bz)
+                val head = world.getBlockAt(bx, y + 1, bz)
+                if (ground.type.isSolid && feet.isPassable && head.isPassable) {
+                    val check = Location(world, cx, y.toDouble(), cz)
                     val dir = playerLoc.toVector().subtract(check.toVector())
                     if (dir.lengthSquared() > 1e-4) check.setDirection(dir)
                     return check
@@ -154,10 +184,6 @@ class WardenManager(private val plugin: TravellersTales) {
         }
         return shriekerLoc.clone().add(0.5, 1.0, 0.5)
     }
-
-    // ========================================================================
-    // 10-MINUTE POST-KILL GRACE PERIOD
-    // ========================================================================
 
     fun applyGracePeriod(player: Player) {
         clearPendingWardenRespawn(player)
@@ -178,32 +204,41 @@ class WardenManager(private val plugin: TravellersTales) {
     }
 
     fun findGracePeriodPlayerInArea(loc: Location): Player? {
+        val world = loc.world ?: return null
         val r = config.shriekerSpawnLockRadius
-        return loc.world?.players?.firstOrNull { player ->
-            !player.isDead &&
-                    abs(player.location.x - loc.x) <= r &&
-                    abs(player.location.z - loc.z) <= r &&
-                    getRemainingGraceSeconds(player) > 0L
+        for (player in world.players) {
+            if (player.isDead) continue
+            val pLoc = player.location
+            if (abs(pLoc.x - loc.x) <= r && abs(pLoc.z - loc.z) <= r && getRemainingGraceSeconds(player) > 0L) {
+                return player
+            }
         }
+        return null
     }
-
-    // ========================================================================
-    // FIGHT REGISTRATION & LIFECYCLE
-    // ========================================================================
 
     fun registerWarden(
         warden: Warden,
         summonerId: UUID? = null,
-        playEmergeIntro: Boolean = false
+        autoAggro: Boolean = false
     ): ActiveWardenFight? {
         if (!config.enabled) return null
         val existing = activeFights[warden.uniqueId]
         if (existing != null) return existing
 
-        val resolvedSummonerId = summonerId ?: warden.location.getNearbyPlayers(32.0)
-            .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-            .minByOrNull { it.location.distanceSquared(warden.location) }
-            ?.uniqueId
+        val wLoc = warden.location
+        val resolvedSummonerId = summonerId ?: run {
+            var nearestId: UUID? = null
+            var bestDistSq = 1024.0
+            for (p in warden.world.players) {
+                if (p.isDead || (p.gameMode != GameMode.SURVIVAL && p.gameMode != GameMode.ADVENTURE)) continue
+                val dSq = p.location.distanceSquared(wLoc)
+                if (dSq <= bestDistSq) {
+                    bestDistSq = dSq
+                    nearestId = p.uniqueId
+                }
+            }
+            nearestId
+        }
 
         resolvedSummonerId?.let { id ->
             Bukkit.getPlayer(id)?.let { clearPendingWardenRespawn(it) }
@@ -211,18 +246,28 @@ class WardenManager(private val plugin: TravellersTales) {
 
         val fight = ActiveWardenFight(plugin, warden, config, resolvedSummonerId)
         activeFights[warden.uniqueId] = fight
-        fight.start(playEmergeIntro)
+        fight.start(autoAggro)
         return fight
     }
 
     fun getFight(warden: Warden): ActiveWardenFight? = activeFights[warden.uniqueId]
 
     fun findNearestPhase2Fight(loc: Location, maxDistance: Double): ActiveWardenFight? {
-        val maxDistSq = maxDistance * maxDistance
-        return activeFights.values
-            .filter { it.warden.isValid && !it.warden.isDead && it.warden.world == loc.world && it.currentPhase >= 2 }
-            .minByOrNull { it.warden.location.distanceSquared(loc) }
-            ?.takeIf { it.warden.location.distanceSquared(loc) <= maxDistSq }
+        val world = loc.world ?: return null
+        var bestDistSq = maxDistance * maxDistance
+        var nearest: ActiveWardenFight? = null
+
+        for (fight in activeFights.values) {
+            if (fight.currentPhase < 2 || fight.world != world) continue
+            val w = fight.warden
+            if (!w.isValid || w.health <= 0.0) continue
+            val dSq = w.location.distanceSquared(loc)
+            if (dSq <= bestDistSq) {
+                bestDistSq = dSq
+                nearest = fight
+            }
+        }
+        return nearest
     }
 
     fun unregisterWarden(wardenId: UUID) {
@@ -230,6 +275,7 @@ class WardenManager(private val plugin: TravellersTales) {
         fight.summonerId?.let { id ->
             Bukkit.getPlayer(id)?.let { clearPendingWardenRespawn(it) }
             offlinePendingRespawns.remove(id)
+            onlinePendingRespawnIds.remove(id)
         }
         fight.onDeath()
     }

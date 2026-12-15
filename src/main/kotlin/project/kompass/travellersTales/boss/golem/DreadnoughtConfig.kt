@@ -15,6 +15,7 @@ data class DreadnoughtConfig(
     val maxCombatDistance: Double,
     val knockbackResistance: Double,
     val attackCadenceTicks: Int,
+    val expLevelsDropped: Int,
     val bossBar: BossBarSettings,
     val healAuraRadius: Double,
     val smashCooldownMillis: Long,
@@ -52,11 +53,19 @@ data class DreadnoughtConfig(
                 rawBarTitle
             }
 
+            val barColor = BossBar.Color.entries.firstOrNull {
+                it.name.equals(barSec?.getString("color"), ignoreCase = true)
+            } ?: BossBar.Color.GREEN
+
+            val barStyle = BossBar.Overlay.entries.firstOrNull {
+                it.name.equals(barSec?.getString("style"), ignoreCase = true)
+            } ?: BossBar.Overlay.PROGRESS
+
             val barSettings = BossBarSettings(
                 enabled = barSec?.getBoolean("enabled", true) ?: true,
                 title = barTitle,
-                color = BossBar.Color.GREEN,
-                overlay = BossBar.Overlay.PROGRESS,
+                color = barColor,
+                overlay = barStyle,
                 flags = if (barSec?.getBoolean("darken-sky", false) == true) setOf(BossBar.Flag.DARKEN_SCREEN) else emptySet(),
                 radius = barSec?.getDouble("radius", 64.0) ?: 64.0
             )
@@ -72,6 +81,7 @@ data class DreadnoughtConfig(
                 maxCombatDistance = sec?.getDouble("max-combat-distance", 256.0) ?: 256.0,
                 knockbackResistance = (sec?.getDouble("knockback-resistance", 1.0) ?: 1.0).coerceIn(0.0, 1.0),
                 attackCadenceTicks = (sec?.getInt("attack-cadence-ticks", 12) ?: 12).coerceAtLeast(5),
+                expLevelsDropped = (sec?.getInt("exp-levels-dropped", 0) ?: 0).coerceAtLeast(0),
                 bossBar = barSettings,
                 healAuraRadius = skillSec?.getDouble("heal-aura-radius", 16.0) ?: 16.0,
                 smashCooldownMillis = (skillSec?.getLong("smash-cooldown-seconds", 20L) ?: 20L) * 1000L,

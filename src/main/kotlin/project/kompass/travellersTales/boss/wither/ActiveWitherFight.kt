@@ -38,8 +38,9 @@ class ActiveWitherFight(
     val world: World
         get() = wither.world
 
-    private val tasks = mutableListOf<BukkitTask>()
+    private val tasks = HashSet<BukkitTask>()
     private val spawnOrigin: Location = wither.location.clone()
+    private var isCleanedUp: Boolean = false
 
     private val wasAdvanceTime: Boolean = world.getGameRuleValue(GameRules.ADVANCE_TIME)
     private val wasMobGriefing: Boolean = world.getGameRuleValue(GameRules.MOB_GRIEFING)
@@ -67,10 +68,11 @@ class ActiveWitherFight(
     private var lastDirectHitCounterMillis: Long = 0L
     private var homingStand: ArmorStand? = null
     private var witherTeam: Team? = null
+    private var phase1MusicTask: BukkitTask? = null
 
     fun start() {
         setupTeam()
-        configureWitherEntity()
+        configureWardenAndWitherEntity()
         plugin.bossBarManager.createBossBar(wither, config.bossBar)
         applyEnvironmentAndIntro()
         scheduleCoreLoops()
@@ -85,8 +87,7 @@ class ActiveWitherFight(
         witherTeam?.addEntity(loaded)
         plugin.bossBarManager.rebindEntity(loaded)
 
-        // If the chunk unloaded mid-charge or mid-slam, restore AI & vulnerability immediately
-        if (wasUnloaded && !loaded.isDead && !inIntro) {
+        if (wasUnloaded && loaded.health > 0.0 && !inIntro) {
             inMidpoint = false
             isCharging = false
             loaded.setInvulnerable(false)
@@ -116,7 +117,7 @@ class ActiveWitherFight(
         }
     }
 
-    private fun configureWitherEntity() {
+    private fun configureWardenAndWitherEntity() {
         wither.persistentDataContainer.set(MobKeys.MOB_ID, PersistentDataType.STRING, "the_wither")
         wither.customName("<bold><dark_purple>The Wither</dark_purple></bold>".mm())
         wither.isPersistent = true
@@ -167,11 +168,12 @@ class ActiveWitherFight(
             breakBoxAround(wither.location, 2, 1..5, 2, dropItems = true)
         }
 
-        val nearbyPlayers = wither.location.getNearbyPlayers(100.0)
+        val wLoc = wither.location
+        val nearbyPlayers = collectPlayersWithin(wLoc, 100.0)
         nearbyPlayers.forEach { p ->
             p.stopSound(org.bukkit.SoundCategory.MUSIC)
-            p.playSound(wither.location, "minecraft:wither.10sec", SoundCategory.RECORDS, 1f, 1f)
-            p.playSound(wither.location, org.bukkit.Sound.MUSIC_NETHER_BASALT_DELTAS, SoundCategory.MUSIC, 2f, 1f)
+            p.playSound(wLoc, "minecraft:wither.10sec", SoundCategory.RECORDS, 1f, 1f)
+            p.playSound(wLoc, org.bukkit.Sound.MUSIC_NETHER_BASALT_DELTAS, SoundCategory.MUSIC, 2f, 1f)
             p.playSound(p.location, org.bukkit.Sound.ENTITY_PARROT_IMITATE_WITHER, SoundCategory.HOSTILE, 2f, 0.5f)
         }
 
@@ -192,30 +194,49 @@ class ActiveWitherFight(
                 applyGravityPull(p)
             }
 
-            val soulTask = runTimer(1L, 1L) {
-                if (!inIntro || !ensureLiveWither()) return@runTimer
+            var soulStep = 0
+            var cachedSoulMobs: List<Entity> = emptyList()
+            var soulTask: BukkitTask? = null
+            soulTask = runTimer(1L, 2L) {
+                soulStep++
+                if (!inIntro || !ensureLiveWither()) {
+                    cancelTask(soulTask)
+                    return@runTimer
+                }
+                if (soulStep % 10 == 1) {
+                    cachedSoulMobs = wither.location.getNearbyEntities(50.0, 50.0, 50.0)
+                        .filter { it.type in WitherTags.MOBS_WITH_SOULS && it != wither }
+                }
                 val targetLoc = wither.location.add(0.0, 1.0, 0.0)
                 val trailData = Particle.Trail(targetLoc, Color.fromRGB(5, 4, 3), 30)
-                wither.location.getNearbyEntities(50.0, 50.0, 50.0)
-                    .filter { it.type in WitherTags.MOBS_WITH_SOULS && it != wither }
-                    .forEach { soulMob ->
+                for (soulMob in cachedSoulMobs) {
+                    if (soulMob.isValid) {
                         world.spawnParticle(Particle.TRAIL, soulMob.location.add(0.0, 0.5, 0.0), 15, 0.5, 0.5, 0.5, 0.1, trailData)
                     }
+                }
             }
             runLater(200L) {
-                soulTask.cancel()
+                cancelTask(soulTask)
                 clearAllGravityPulls()
             }
         } else if (config.animationMode == AnimationMode.BEDROCK) {
-            val spinTask = runTimer(1L, 1L) {
-                if (!inIntro || !ensureLiveWither()) return@runTimer
+            var spinTask: BukkitTask? = null
+            spinTask = runTimer(1L, 1L) {
+                if (!inIntro || !ensureLiveWither()) {
+                    cancelTask(spinTask)
+                    return@runTimer
+                }
                 wither.setRotation(wither.yaw + 20f, wither.pitch)
             }
-            runLater(219L) { spinTask.cancel() }
+            runLater(219L) { cancelTask(spinTask) }
         }
 
-        val introPulse = runTimer(1L, 20L) {
-            if (!inIntro || !ensureLiveWither()) return@runTimer
+        var introPulse: BukkitTask? = null
+        introPulse = runTimer(1L, 20L) {
+            if (!inIntro || !ensureLiveWither()) {
+                cancelTask(introPulse)
+                return@runTimer
+            }
             if (config.animationMode == AnimationMode.DEFAULT) {
                 world.spawnParticle(
                     Particle.DUST_COLOR_TRANSITION,
@@ -231,12 +252,12 @@ class ActiveWitherFight(
 
         runLater(219L) {
             inIntro = false
-            introPulse.cancel()
+            cancelTask(introPulse)
             clearAllGravityPulls()
             if (!ensureLiveWither()) return@runLater
 
             wither.invulnerableTicks = 0
-            wither.isInvulnerable = false
+            wither.setInvulnerable(false)
             wither.removePotionEffect(PotionEffectType.SLOW_FALLING)
             wither.getAttribute(Attribute.FLYING_SPEED)?.baseValue = 1.0
 
@@ -249,10 +270,17 @@ class ActiveWitherFight(
                 world.playSound(wither.location, org.bukkit.Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 1f, 1f)
             }
 
-            runTimer(1L, 2780L) {
-                if (inPhase2 || !ensureLiveWither()) return@runTimer
-                wither.location.getNearbyPlayers(200.0).forEach { p ->
-                    p.playSound(p.location, "minecraft:wither.phase1", SoundCategory.RECORDS, 1f, 1f)
+            phase1MusicTask = runTimer(1L, 2780L) {
+                if (inPhase2 || !ensureLiveWither()) {
+                    cancelTask(phase1MusicTask)
+                    phase1MusicTask = null
+                    return@runTimer
+                }
+                val musicLoc = wither.location
+                for (p in world.players) {
+                    if (p.location.distanceSquared(musicLoc) <= 40000.0) { // 200^2
+                        p.playSound(p.location, "minecraft:wither.phase1", SoundCategory.RECORDS, 1f, 1f)
+                    }
                 }
             }
         }
@@ -264,7 +292,7 @@ class ActiveWitherFight(
 
     private fun scheduleCoreLoops() {
         runTimer(1L, 1L) {
-            if (!ensureLiveWither() || wither.isDead) return@runTimer
+            if (isCleanedUp || !ensureLiveWither() || wither.health <= 0.0) return@runTimer
 
             if (inPhase2 && wither.health >= config.midpointThreshold) {
                 wither.health = (config.midpointThreshold - 2.0).coerceAtLeast(1.0)
@@ -280,11 +308,9 @@ class ActiveWitherFight(
 
         if (config.animationMode == AnimationMode.DEFAULT) {
             runTimer(240L, 2L) {
-                if (inPhase2 || !ensureLiveWither() || inMidpoint || inIntro) return@runTimer
+                if (isCleanedUp || inPhase2 || !ensureLiveWither() || inMidpoint || inIntro) return@runTimer
                 if (wither.health > config.midpointThreshold) {
-                    val nearestPlayer = wither.location.getNearbyPlayers(10.0)
-                        .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-                        .minByOrNull { it.location.distanceSquared(wither.location) }
+                    val nearestPlayer = nearestSurvivalPlayer(wither.location, 10.0)
                     if (nearestPlayer != null) {
                         shiftAwayFrom(nearestPlayer)
                     }
@@ -292,9 +318,9 @@ class ActiveWitherFight(
             }
         }
 
-        // 5-Tick Loop: MaxCombatDistance (256.0) check, Aura particles, Iron Golem debuff, Blaze archer dismount
+        // 5-Tick Loop: MaxCombatDistance check, Aura particles, Iron Golem debuff, Blaze archer dismount
         runTimer(5L, 5L) {
-            if (!ensureLiveWither()) return@runTimer
+            if (isCleanedUp || !ensureLiveWither() || wither.health <= 0.0) return@runTimer
             if (wither.world == spawnOrigin.world &&
                 wither.location.distanceSquared(spawnOrigin) > config.maxCombatDistanceSquared
             ) {
@@ -308,7 +334,14 @@ class ActiveWitherFight(
                 world.spawnParticle(Particle.TRIAL_OMEN, wLoc.clone().add(0.0, 1.0, 0.0), 10, 1.0, 1.0, 1.0, 2.0)
             }
 
-            wLoc.getNearbyEntities(config.followRange, config.followRange, config.followRange).forEach { ent ->
+            val followSq = config.followRange * config.followRange
+            for (ent in world.getEntitiesByClasses(
+                WitherSkeleton::class.java,
+                PigZombie::class.java,
+                Blaze::class.java,
+                IronGolem::class.java
+            )) {
+                if (!ent.isValid || ent.location.distanceSquared(wLoc) > followSq) continue
                 val pdc = ent.persistentDataContainer
                 if (pdc.has(MobKeys.WITHER_MINION, PersistentDataType.BYTE)) {
                     witherTeam?.addEntity(ent)
@@ -320,7 +353,8 @@ class ActiveWitherFight(
                         world.spawnParticle(Particle.SMOKE, ent.location, 1, 0.0, 0.0, 0.0, 0.0)
                         world.spawnParticle(Particle.LAVA, ent.location.add(0.0, -1.0, 0.0), 4, 0.2, 0.2, 0.2, 0.003)
                     }
-                    if (!ent.location.clone().add(0.0, -0.1, 0.0).block.type.isAir) {
+                    val belowLoc = ent.location.add(0.0, -0.1, 0.0)
+                    if (world.isChunkLoaded(belowLoc.blockX shr 4, belowLoc.blockZ shr 4) && !belowLoc.block.type.isAir) {
                         ent.passengers.toList().forEach { ent.removePassenger(it) }
                     }
                 }
@@ -332,12 +366,12 @@ class ActiveWitherFight(
         }
 
         runTimer(40L, 40L) {
-            if (!ensureLiveWither()) return@runTimer
+            if (isCleanedUp || !ensureLiveWither() || wither.health <= 0.0) return@runTimer
             convertNearbyUndead()
         }
 
         runTimer(300L, 40L) {
-            if (!ensureLiveWither() || inMidpoint || isCharging) return@runTimer
+            if (isCleanedUp || !ensureLiveWither() || wither.health <= 0.0 || inMidpoint || isCharging) return@runTimer
             unstuckCheck()
         }
 
@@ -350,7 +384,7 @@ class ActiveWitherFight(
         }
 
         runTimer(440L, 160L) {
-            if (!ensureLiveWither() || isEnraged || inMidpoint || inIntro) return@runTimer
+            if (isCleanedUp || !ensureLiveWither() || wither.health <= 0.0 || isEnraged || inMidpoint || inIntro) return@runTimer
             launchAimedSkull(dangerous = true, customName = "Wither Missile", forwardOffset = 0.0)
         }
 
@@ -407,8 +441,12 @@ class ActiveWitherFight(
 
         world.createExplosion(wither.location.add(0.0, -1.0, 0.0), 4f, false, config.destruction, wither)
 
-        val hasBedrockAbove = (1..7).any {
-            wither.location.clone().add(0.0, it.toDouble(), 0.0).block.type == Material.BEDROCK
+        val wLoc = wither.location
+        val bx = wLoc.blockX
+        val bz = wLoc.blockZ
+        val hasBedrockAbove = world.isChunkLoaded(bx shr 4, bz shr 4) && (1..7).any { dy ->
+            val y = (wLoc.blockY + dy).coerceIn(world.minHeight, world.maxHeight - 1)
+            world.getBlockAt(bx, y, bz).type == Material.BEDROCK
         }
         if (!hasBedrockAbove) {
             wither.velocity = Vector(0.0, 4.5, 0.0)
@@ -427,7 +465,7 @@ class ActiveWitherFight(
 
     private fun scheduleNextHomingCheck(delayTicks: Long) {
         runLater(delayTicks) {
-            if (wither.isDead) return@runLater
+            if (isCleanedUp || wither.health <= 0.0) return@runLater
             if (ensureLiveWither() && wither.health <= config.homingThreshold && (homingStand == null || !homingStand!!.isValid)) {
                 spawnHomingSkull()
             }
@@ -445,12 +483,10 @@ class ActiveWitherFight(
         var task: BukkitTask? = null
         task = runTimer(1L, 1L) {
             ticksAlive++
-            val target = stand.location.getNearbyPlayers(config.followRange)
-                .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-                .minByOrNull { it.location.distanceSquared(stand.location) }
-            if (!stand.isValid || !ensureLiveWither() || target == null || ticksAlive > 300) {
+            val target = nearestSurvivalPlayer(stand.location, config.followRange)
+            if (isCleanedUp || !stand.isValid || !ensureLiveWither() || wither.health <= 0.0 || target == null || ticksAlive > 300) {
                 stand.remove()
-                task?.cancel()
+                cancelTask(task)
                 return@runTimer
             }
 
@@ -466,19 +502,23 @@ class ActiveWitherFight(
             stand.teleport(nextLoc)
             stand.headPose = EulerAngle(Math.toRadians(nextLoc.pitch.toDouble()), 0.0, 0.0)
 
-            world.spawnParticle(Particle.SMOKE, stand.location.add(0.0, 1.5, 0.0), 4, 0.2, 0.2, 0.2, 0.0)
-            stand.location.getNearbyPlayers(7.0).forEach { p ->
-                p.playSound(stand.location, org.bukkit.Sound.ENTITY_EXPERIENCE_ORB_PICKUP, SoundCategory.HOSTILE, 1f, 2f)
+            val sLoc = stand.location
+            world.spawnParticle(Particle.SMOKE, sLoc.clone().add(0.0, 1.5, 0.0), 4, 0.2, 0.2, 0.2, 0.0)
+            for (p in world.players) {
+                if (p.location.distanceSquared(sLoc) <= 49.0) { // 7^2
+                    p.playSound(sLoc, org.bukkit.Sound.ENTITY_EXPERIENCE_ORB_PICKUP, SoundCategory.HOSTILE, 1f, 2f)
+                }
             }
 
-            val hitPlayer = stand.location.getNearbyPlayers(0.65).isNotEmpty()
-            val hitBlock = !stand.eyeLocation.add(dir.clone().normalize()).block.type.isAir
+            val hitPlayer = world.players.any { !it.isDead && it.location.distanceSquared(sLoc) <= 0.4225 } // 0.65^2
+            val aheadLoc = stand.eyeLocation.add(dir.clone().normalize())
+            val hitBlock = world.isChunkLoaded(aheadLoc.blockX shr 4, aheadLoc.blockZ shr 4) && !aheadLoc.block.type.isAir
             if (hitPlayer || hitBlock) {
-                world.createExplosion(stand.location, 2f, false, config.destruction, wither)
-                world.spawnParticle(Particle.LAVA, stand.location, 100, 1.0, 1.0, 1.0, 0.01, null, true)
-                world.playSound(stand.location, org.bukkit.Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 2f, 1.7f)
+                world.createExplosion(sLoc, 2f, false, config.destruction, wither)
+                world.spawnParticle(Particle.LAVA, sLoc, 100, 1.0, 1.0, 1.0, 0.01, null, true)
+                world.playSound(sLoc, org.bukkit.Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 2f, 1.7f)
                 stand.remove()
-                task?.cancel()
+                cancelTask(task)
             }
         }
     }
@@ -489,6 +529,9 @@ class ActiveWitherFight(
 
     private fun triggerMidpoint() {
         inPhase2 = true
+        cancelTask(phase1MusicTask)
+        phase1MusicTask = null
+
         if (!isEnraged) {
             plugin.bossBarManager.updateBarAppearance(
                 wither,
@@ -508,9 +551,12 @@ class ActiveWitherFight(
             p.stopSound(Sound.sound(Key.key("minecraft:wither.phase1"), Sound.Source.RECORD, 1f, 1f))
         }
         runTimer(1L, 4660L) {
-            if (!ensureLiveWither()) return@runTimer
-            wither.location.getNearbyPlayers(200.0).forEach { p ->
-                p.playSound(p.location, "minecraft:wither.phase2", SoundCategory.RECORDS, 1f, 1f)
+            if (isCleanedUp || !ensureLiveWither() || wither.health <= 0.0) return@runTimer
+            val wLoc = wither.location
+            for (p in world.players) {
+                if (p.location.distanceSquared(wLoc) <= 40000.0) {
+                    p.playSound(p.location, "minecraft:wither.phase2", SoundCategory.RECORDS, 1f, 1f)
+                }
             }
         }
 
@@ -527,7 +573,7 @@ class ActiveWitherFight(
         if (config.animationMode != AnimationMode.DEFAULT) return
 
         inMidpoint = true
-        wither.isInvulnerable = true
+        wither.setInvulnerable(true)
         wither.setAI(false)
         wither.setGravity(false)
 
@@ -538,7 +584,7 @@ class ActiveWitherFight(
         world.playSound(wither.location, org.bukkit.Sound.ENTITY_WITHER_SKELETON_HURT, SoundCategory.HOSTILE, 0.8f, 0.5f)
         world.playSound(wither.location, org.bukkit.Sound.ENTITY_WITHER_SPAWN, SoundCategory.HOSTILE, 2f, 0.8f)
 
-        val playerCount = wither.location.getNearbyPlayers(100.0).size
+        val playerCount = collectPlayersWithin(wither.location, 100.0).size
         val archerCount = when {
             playerCount <= 4 -> 10
             playerCount <= 9 -> 20
@@ -558,9 +604,9 @@ class ActiveWitherFight(
         var slamPhase = false
         var midTask: BukkitTask? = null
         midTask = runTimer(1L, 1L) {
-            if (!ensureLiveWither()) {
+            if (!ensureLiveWither() || wither.health <= 0.0) {
                 inMidpoint = false
-                midTask?.cancel()
+                cancelTask(midTask)
                 return@runTimer
             }
             midpointTicks++
@@ -572,13 +618,15 @@ class ActiveWitherFight(
                 } else {
                     val upLoc = wither.location.add(0.0, 1.0, 0.0)
                     upLoc.yaw += 20f
-                    if (upLoc.block.type != Material.BEDROCK) {
+                    if (world.isChunkLoaded(upLoc.blockX shr 4, upLoc.blockZ shr 4) && upLoc.block.type != Material.BEDROCK) {
                         wither.teleport(upLoc)
                     }
                 }
             } else {
-                if (wither.isOnGround || !wither.location.clone().add(0.0, -0.8, 0.0).block.type.isAir || midpointTicks > 100) {
-                    midTask?.cancel()
+                val belowLoc = wither.location.add(0.0, -0.8, 0.0)
+                val hitGround = world.isChunkLoaded(belowLoc.blockX shr 4, belowLoc.blockZ shr 4) && !belowLoc.block.type.isAir
+                if (wither.isOnGround || hitGround || midpointTicks > 100) {
+                    cancelTask(midTask)
                     onMidpointGroundSlam()
                 } else {
                     wither.velocity = Vector(0.0, -3.5, 0.0)
@@ -589,7 +637,7 @@ class ActiveWitherFight(
 
     private fun onMidpointGroundSlam() {
         inMidpoint = false
-        wither.isInvulnerable = false
+        wither.setInvulnerable(false)
         wither.invulnerableTicks = 0
         wither.setAI(true)
         wither.setGravity(true)
@@ -616,10 +664,13 @@ class ActiveWitherFight(
                     world.playSound(loc, org.bukkit.Sound.BLOCK_STONE_BREAK, SoundCategory.BLOCKS, 1f, 0.5f)
                 }
 
-                loc.getNearbyPlayers(14.0).forEach { p ->
-                    val d = p.location.distance(loc)
-                    if (d in distRange) {
-                        p.addPotionEffect(PotionEffect(PotionEffectType.LEVITATION, 20, levAmp, false, false, true))
+                for (p in world.players) {
+                    val dSq = p.location.distanceSquared(loc)
+                    if (dSq <= 196.0) {
+                        val d = kotlin.math.sqrt(dSq)
+                        if (d in distRange) {
+                            p.addPotionEffect(PotionEffect(PotionEffectType.LEVITATION, 20, levAmp, false, false, true))
+                        }
                     }
                 }
             }
@@ -627,7 +678,12 @@ class ActiveWitherFight(
 
         runLater(10L) {
             if (ensureLiveWither()) {
-                wither.location.getNearbyPlayers(30.0).forEach { it.removePotionEffect(PotionEffectType.LEVITATION) }
+                val loc = wither.location
+                for (p in world.players) {
+                    if (p.location.distanceSquared(loc) <= 900.0) {
+                        p.removePotionEffect(PotionEffectType.LEVITATION)
+                    }
+                }
             }
         }
 
@@ -648,7 +704,7 @@ class ActiveWitherFight(
     // ========================================================================
 
     private fun startChargeSequence() {
-        if (wither.isDead) return
+        if (isCleanedUp || wither.health <= 0.0) return
         if (!ensureLiveWither() || inMidpoint || inIntro) {
             runLater(80L) { startChargeSequence() }
             return
@@ -658,18 +714,19 @@ class ActiveWitherFight(
         wither.setAI(false)
         wither.isGlowing = true
 
-        val nearestPlayer = wither.location.getNearbyPlayers(config.followRange)
-            .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-            .minByOrNull { it.location.distanceSquared(wither.location) }
+        val nearestPlayer = nearestSurvivalPlayer(wither.location, config.followRange)
         if (nearestPlayer != null) {
             faceEntity(wither, nearestPlayer.location)
         }
 
-        world.playSound(wither.location, org.bukkit.Sound.ENTITY_BREEZE_INHALE, SoundCategory.HOSTILE, 1.5f, 0.5f)
-        world.playSound(wither.location, org.bukkit.Sound.ENTITY_WITHER_DEATH, SoundCategory.HOSTILE, 0.8f, 2f)
-        wither.location.getNearbyPlayers(30.0).forEach { p ->
-            p.playSound(p.location, org.bukkit.Sound.ENTITY_EXPERIENCE_ORB_PICKUP, SoundCategory.PLAYERS, 1f, 0.7f)
-            p.playSound(p.location, org.bukkit.Sound.ENTITY_EXPERIENCE_ORB_PICKUP, SoundCategory.PLAYERS, 1f, 0.6f)
+        val wLoc = wither.location
+        world.playSound(wLoc, org.bukkit.Sound.ENTITY_BREEZE_INHALE, SoundCategory.HOSTILE, 1.5f, 0.5f)
+        world.playSound(wLoc, org.bukkit.Sound.ENTITY_WITHER_DEATH, SoundCategory.HOSTILE, 0.8f, 2f)
+        for (p in world.players) {
+            if (p.location.distanceSquared(wLoc) <= 900.0) {
+                p.playSound(p.location, org.bukkit.Sound.ENTITY_EXPERIENCE_ORB_PICKUP, SoundCategory.PLAYERS, 1f, 0.7f)
+                p.playSound(p.location, org.bukkit.Sound.ENTITY_EXPERIENCE_ORB_PICKUP, SoundCategory.PLAYERS, 1f, 0.6f)
+            }
         }
 
         val windupTicks = if (isEnraged) 10L else 30L
@@ -677,13 +734,11 @@ class ActiveWitherFight(
         val stepSpeed = if (isEnraged) 2.3 else 1.4
 
         runLater(windupTicks) {
-            if (!ensureLiveWither()) {
+            if (!ensureLiveWither() || wither.health <= 0.0) {
                 isCharging = false
                 return@runLater
             }
-            val target = wither.location.getNearbyPlayers(config.followRange)
-                .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-                .minByOrNull { it.location.distanceSquared(wither.location) }
+            val target = nearestSurvivalPlayer(wither.location, config.followRange)
             if (target != null) {
                 faceEntity(wither, target.location)
             }
@@ -698,17 +753,23 @@ class ActiveWitherFight(
             var chargeTask: BukkitTask? = null
             chargeTask = runTimer(1L, 1L) {
                 step++
-                if (!ensureLiveWither() || step > chargeDurationTicks) {
-                    chargeTask?.cancel()
+                if (!ensureLiveWither() || wither.health <= 0.0 || step > chargeDurationTicks) {
+                    cancelTask(chargeTask)
                     finishCharge()
                     return@runTimer
                 }
 
                 val nextLoc = wither.location.clone().add(chargeDir.clone().multiply(stepSpeed))
+                if (!world.isChunkLoaded(nextLoc.blockX shr 4, nextLoc.blockZ shr 4)) {
+                    cancelTask(chargeTask)
+                    finishCharge()
+                    return@runTimer
+                }
+
                 val nextBlock = nextLoc.block
                 if (nextBlock.type == Material.BEDROCK || (!config.destruction && nextBlock.type.isSolid)) {
                     world.playSound(wither.location, org.bukkit.Sound.BLOCK_ANVIL_PLACE, SoundCategory.HOSTILE, 1f, 2f)
-                    chargeTask?.cancel()
+                    cancelTask(chargeTask)
                     finishCharge()
                     return@runTimer
                 } else {
@@ -720,17 +781,20 @@ class ActiveWitherFight(
                     }
                 }
 
-                wither.location.getNearbyPlayers(2.8).forEach { p ->
-                    if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE) && hitPlayers.add(p.uniqueId)) {
-                        p.damage(14.0, chargeSource)
-                        p.velocity = chargeDir.clone().setY(0.45).multiply(1.3)
+                val curLoc = wither.location
+                for (p in world.players) {
+                    if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
+                        if (p.location.distanceSquared(curLoc) <= 7.84 && hitPlayers.add(p.uniqueId)) { // 2.8^2
+                            p.damage(14.0, chargeSource)
+                            p.velocity = chargeDir.clone().setY(0.45).multiply(1.3)
+                        }
                     }
                 }
 
                 if (config.animationMode == AnimationMode.DEFAULT) {
-                    world.spawnParticle(Particle.LAVA, wither.location, 30, 0.2, 0.2, 0.2, 1.0)
-                    world.spawnParticle(Particle.SQUID_INK, wither.location, 10, 1.5, 2.0, 1.5, 0.1)
-                    world.spawn(wither.location, AreaEffectCloud::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM) { cloud ->
+                    world.spawnParticle(Particle.LAVA, curLoc, 30, 0.2, 0.2, 0.2, 1.0)
+                    world.spawnParticle(Particle.SQUID_INK, curLoc, 10, 1.5, 2.0, 1.5, 0.1)
+                    world.spawn(curLoc, AreaEffectCloud::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM) { cloud ->
                         cloud.setParticle(Particle.SMOKE)
                         cloud.reapplicationDelay = 5
                         cloud.radius = 2.5f
@@ -745,7 +809,7 @@ class ActiveWitherFight(
 
     private fun finishCharge() {
         isCharging = false
-        if (wither.isDead) return
+        if (isCleanedUp || wither.health <= 0.0) return
         if (ensureLiveWither()) {
             wither.setAI(true)
             wither.isGlowing = false
@@ -799,7 +863,7 @@ class ActiveWitherFight(
     }
 
     private fun spawn360SkullRing() {
-        if (!ensureLiveWither()) return
+        if (isCleanedUp || !ensureLiveWither() || wither.health <= 0.0 || !isEnraged) return
         val center = wither.location.add(0.0, 1.0, 0.0)
         val skulls = mutableListOf<WitherSkull>()
 
@@ -815,9 +879,7 @@ class ActiveWitherFight(
         }
 
         runLater(20L) {
-            val target = wither.location.getNearbyPlayers(config.followRange)
-                .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-                .minByOrNull { it.location.distanceSquared(wither.location) }
+            val target = nearestSurvivalPlayer(wither.location, config.followRange)
             skulls.filter { it.isValid }.forEach { s ->
                 s.velocity = Vector(0.0, 0.0, 0.0)
                 s.setGravity(false)
@@ -832,18 +894,14 @@ class ActiveWitherFight(
 
             listOf(10L to 0.5f, 20L to 0.8f, 30L to 1.2f).forEach { (delay, pitch) ->
                 runLater(delay) {
-                    val p = wither.location.getNearbyPlayers(config.followRange)
-                        .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-                        .minByOrNull { it.location.distanceSquared(wither.location) } ?: return@runLater
+                    val p = nearestSurvivalPlayer(wither.location, config.followRange) ?: return@runLater
                     p.playSound(p.location, org.bukkit.Sound.ENTITY_EXPERIENCE_ORB_PICKUP, SoundCategory.PLAYERS, 0.5f, pitch)
                     skulls.filter { it.isValid }.forEach { s -> faceEntity(s, p.eyeLocation) }
                 }
             }
 
             runLater(40L) {
-                val p = wither.location.getNearbyPlayers(config.followRange)
-                    .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-                    .minByOrNull { it.location.distanceSquared(wither.location) }
+                val p = nearestSurvivalPlayer(wither.location, config.followRange)
                 if (p != null) {
                     val eyeVec = p.eyeLocation.toVector()
                     skulls.filter { it.isValid }.forEach { s ->
@@ -858,7 +916,7 @@ class ActiveWitherFight(
                         world.createExplosion(s.location, 3f, false, config.destruction, wither)
                         s.remove()
                     }
-                    if (!wither.isDead && isEnraged) {
+                    if (!isCleanedUp && ensureLiveWither() && wither.health > 0.0 && isEnraged) {
                         runLater(100L) { spawn360SkullRing() }
                     }
                 }
@@ -868,10 +926,8 @@ class ActiveWitherFight(
 
     private fun startWindDashLoop() {
         runTimer(1L, 60L) {
-            if (!ensureLiveWither() || isCharging || inMidpoint || inIntro) return@runTimer
-            val target = wither.location.getNearbyPlayers(config.followRange)
-                .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-                .minByOrNull { it.location.distanceSquared(wither.location) } ?: return@runTimer
+            if (isCleanedUp || !ensureLiveWither() || wither.health <= 0.0 || isCharging || inMidpoint || inIntro) return@runTimer
+            val target = nearestSurvivalPlayer(wither.location, config.followRange) ?: return@runTimer
 
             faceEntity(wither, target.location)
             val flatDir = target.location.toVector().subtract(wither.location.toVector()).setY(0.0)
@@ -882,13 +938,13 @@ class ActiveWitherFight(
             var dashTask: BukkitTask? = null
             dashTask = runTimer(1L, 1L) {
                 dashStep++
-                if (!ensureLiveWither() || isCharging || inMidpoint || dashStep > 5) {
-                    dashTask?.cancel()
+                if (!ensureLiveWither() || wither.health <= 0.0 || isCharging || inMidpoint || dashStep > 5) {
+                    cancelTask(dashTask)
                     return@runTimer
                 }
 
                 val candidate = wither.location.clone().add(dashDir)
-                if (!candidate.block.type.isSolid) {
+                if (world.isChunkLoaded(candidate.blockX shr 4, candidate.blockZ shr 4) && !candidate.block.type.isSolid) {
                     wither.teleport(candidate)
                 }
 
@@ -904,9 +960,7 @@ class ActiveWitherFight(
     }
 
     private fun launchAimedSkull(dangerous: Boolean, customName: String, forwardOffset: Double) {
-        val target = wither.location.getNearbyPlayers(config.followRange)
-            .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-            .minByOrNull { it.location.distanceSquared(wither.location) } ?: return
+        val target = nearestSurvivalPlayer(wither.location, config.followRange) ?: return
 
         faceEntity(wither, target.eyeLocation)
         val spawnLoc = wither.location.clone().add(0.0, 3.0, 0.0)
@@ -924,11 +978,11 @@ class ActiveWitherFight(
 
     private fun scheduleNextBurstVolley(delayTicks: Long) {
         runLater(delayTicks) {
-            if (wither.isDead) return@runLater
+            if (isCleanedUp || wither.health <= 0.0) return@runLater
             if (ensureLiveWither()) {
                 for (i in 0 until 5) {
                     runLater(i * 2L) {
-                        if (ensureLiveWither() && !inMidpoint && !inIntro) {
+                        if (ensureLiveWither() && wither.health > 0.0 && !inMidpoint && !inIntro) {
                             launchAimedSkull(dangerous = false, customName = "burst wither skulls", forwardOffset = 2.0)
                         }
                     }
@@ -940,19 +994,31 @@ class ActiveWitherFight(
     }
 
     private fun tickSkullImpactExplosions() {
-        wither.location.getNearbyEntitiesByType(WitherSkull::class.java, config.followRange).forEach { skull ->
-            if (skull.persistentDataContainer.has(MobKeys.WITHER_TEMP_ENTITY, PersistentDataType.BYTE)) return@forEach
+        val skulls = world.getEntitiesByClass(WitherSkull::class.java)
+        if (skulls.isEmpty()) return
+
+        val wLoc = wither.location
+        val followSq = config.followRange * config.followRange
+        for (skull in skulls) {
+            if (!skull.isValid) continue
+            if (skull.persistentDataContainer.has(MobKeys.WITHER_TEMP_ENTITY, PersistentDataType.BYTE)) continue
+            if (skull.location.distanceSquared(wLoc) > followSq) continue
+
             val dir = skull.velocity.clone()
-            if (dir.lengthSquared() < 1e-4) return@forEach
-            val aheadBlock = skull.location.add(dir.normalize()).block
+            if (dir.lengthSquared() < 1e-4) continue
+            val aheadLoc = skull.location.add(dir.normalize())
+            if (!world.isChunkLoaded(aheadLoc.blockX shr 4, aheadLoc.blockZ shr 4)) continue
+
+            val aheadBlock = aheadLoc.block
             if (!aheadBlock.type.isAir && aheadBlock.type != Material.WATER) {
+                val sLoc = skull.location
                 if (skull.isCharged) {
-                    world.createExplosion(skull.location, 3f, false, config.destruction, wither)
-                    world.spawnParticle(Particle.EXPLOSION, skull.location, 50, 1.5, 1.5, 1.5, 0.0)
-                    world.spawnParticle(Particle.CAMPFIRE_SIGNAL_SMOKE, skull.location, 200, 1.0, 1.5, 1.0, 0.0)
+                    world.createExplosion(sLoc, 3f, false, config.destruction, wither)
+                    world.spawnParticle(Particle.EXPLOSION, sLoc, 50, 1.5, 1.5, 1.5, 0.0)
+                    world.spawnParticle(Particle.CAMPFIRE_SIGNAL_SMOKE, sLoc, 200, 1.0, 1.5, 1.0, 0.0)
                 } else {
-                    world.createExplosion(skull.location, 2f, false, config.destruction, wither)
-                    world.spawnParticle(Particle.SMOKE, skull.location, 200, 2.0, 2.0, 2.0, 0.01, null, true)
+                    world.createExplosion(sLoc, 2f, false, config.destruction, wither)
+                    world.spawnParticle(Particle.SMOKE, sLoc, 200, 2.0, 2.0, 2.0, 0.01, null, true)
                 }
                 skull.remove()
             }
@@ -961,7 +1027,7 @@ class ActiveWitherFight(
 
     private fun scheduleNextGuardSpawn(delayTicks: Long) {
         runLater(delayTicks) {
-            if (wither.isDead) return@runLater
+            if (isCleanedUp || wither.health <= 0.0) return@runLater
             if (ensureLiveWither()) {
                 val hasNearbySkeleton = wither.location.getNearbyEntitiesByType(WitherSkeleton::class.java, 10.0).isNotEmpty()
                 if (!hasNearbySkeleton && !inIntro) {
@@ -1001,18 +1067,28 @@ class ActiveWitherFight(
 
     private fun unstuckCheck() {
         val loc = wither.location
-        if (!isEnraged && (loc.clone().add(0.0, -0.5, 0.0).block.type == Material.WATER ||
-                    loc.clone().add(0.0, 0.5, 0.0).block.type == Material.WATER)
-        ) {
-            wither.velocity = Vector(0.0, 3.0, 0.0)
+        val bx = loc.blockX
+        val by = loc.blockY
+        val bz = loc.blockZ
+        if (!world.isChunkLoaded(bx shr 4, bz shr 4)) return
+
+        val minY = world.minHeight
+        val maxY = world.maxHeight - 1
+
+        if (!isEnraged) {
+            val belowWater = world.getBlockAt(bx, (loc.y - 0.5).toInt().coerceIn(minY, maxY), bz).type == Material.WATER
+            val aboveWater = world.getBlockAt(bx, (loc.y + 0.5).toInt().coerceIn(minY, maxY), bz).type == Material.WATER
+            if (belowWater || aboveWater) {
+                wither.velocity = Vector(0.0, 3.0, 0.0)
+            }
         }
 
         for (r in 1..3) {
-            if (loc.clone().add(0.0, r.toDouble(), 0.0).block.type == Material.BEDROCK) {
+            if (world.getBlockAt(bx, (by + r).coerceIn(minY, maxY), bz).type == Material.BEDROCK) {
                 wither.velocity = Vector(0.0, -3.0, 0.0)
                 break
             }
-            if (loc.clone().add(0.0, -r.toDouble(), 0.0).block.type == Material.BEDROCK) {
+            if (world.getBlockAt(bx, (by - r).coerceIn(minY, maxY), bz).type == Material.BEDROCK) {
                 wither.velocity = Vector(0.0, 3.0, 0.0)
                 break
             }
@@ -1020,9 +1096,13 @@ class ActiveWitherFight(
 
         if (config.destruction) {
             for (x in -2..2) {
-                for (y in 0..2) {
-                    for (z in -2..2) {
-                        val b = loc.clone().add(x.toDouble(), y.toDouble(), z.toDouble()).block
+                val cbx = bx + x
+                for (z in -2..2) {
+                    val cbz = bz + z
+                    if (!world.isChunkLoaded(cbx shr 4, cbz shr 4)) continue
+                    for (y in 0..2) {
+                        val cby = (by + y).coerceIn(minY, maxY)
+                        val b = world.getBlockAt(cbx, cby, cbz)
                         if (b.type in WitherTags.BREAKABLE_BLOCKS) {
                             b.type = Material.AIR
                         }
@@ -1037,6 +1117,7 @@ class ActiveWitherFight(
     // ========================================================================
 
     fun onDeath(deathLocation: Location) {
+        isCleanedUp = true
         cancelAllTasks()
         plugin.bossBarManager.unregisterById(witherId)
 
@@ -1052,7 +1133,7 @@ class ActiveWitherFight(
     }
 
     private fun presentNetherStarAndRewards(starItem: Item?, anchorLoc: Location) {
-        anchorLoc.getNearbyEntitiesByType(Item::class.java, 10.0).forEach { it.isInvulnerable = true }
+        anchorLoc.getNearbyEntitiesByType(Item::class.java, 10.0).forEach { it.setInvulnerable(true) }
 
         if (config.dropTrophy) {
             WitherMinionFactory.spawnTrophyItem(anchorLoc)
@@ -1069,7 +1150,7 @@ class ActiveWitherFight(
             starItem.teleport(starItem.location.add(0.0, 0.75, 0.0))
         }
         starItem.pickupDelay = 20
-        starItem.isInvulnerable = true
+        starItem.setInvulnerable(true)
         starItem.setGravity(false)
         starItem.velocity = Vector(0.0, 0.0, 0.0)
 
@@ -1158,6 +1239,7 @@ class ActiveWitherFight(
     }
 
     fun forceCleanup(killWither: Boolean) {
+        isCleanedUp = true
         cancelAllTasks()
         plugin.bossBarManager.unregisterById(witherId)
         restoreWorldState()
@@ -1191,7 +1273,15 @@ class ActiveWitherFight(
 
     private fun purgeMinionsAndTempEntities() {
         homingStand?.remove()
-        world.entities.forEach { ent ->
+        for (ent in world.getEntitiesByClasses(
+            WitherSkeleton::class.java,
+            PigZombie::class.java,
+            Blaze::class.java,
+            WitherSkull::class.java,
+            ArmorStand::class.java,
+            WindCharge::class.java,
+            ItemDisplay::class.java
+        )) {
             val pdc = ent.persistentDataContainer
             if (pdc.has(MobKeys.WITHER_MINION, PersistentDataType.BYTE) ||
                 pdc.has(MobKeys.WITHER_ARCHER, PersistentDataType.BYTE) ||
@@ -1200,6 +1290,32 @@ class ActiveWitherFight(
                 ent.remove()
             }
         }
+    }
+
+    private fun nearestSurvivalPlayer(center: Location, radius: Double): Player? {
+        val radiusSq = radius * radius
+        var nearest: Player? = null
+        var bestDistSq = radiusSq
+        for (p in world.players) {
+            if (p.isDead || (p.gameMode != GameMode.SURVIVAL && p.gameMode != GameMode.ADVENTURE)) continue
+            val dSq = p.location.distanceSquared(center)
+            if (dSq <= bestDistSq) {
+                bestDistSq = dSq
+                nearest = p
+            }
+        }
+        return nearest
+    }
+
+    private fun collectPlayersWithin(center: Location, radius: Double): List<Player> {
+        val radiusSq = radius * radius
+        val result = mutableListOf<Player>()
+        for (p in world.players) {
+            if (p.location.distanceSquared(center) <= radiusSq) {
+                result.add(p)
+            }
+        }
+        return result
     }
 
     private fun applyGravityPull(player: Player) {
@@ -1218,10 +1334,20 @@ class ActiveWitherFight(
     }
 
     private fun breakBoxAround(center: Location, rx: Int, yRange: IntRange, rz: Int, dropItems: Boolean) {
+        val cx = center.blockX
+        val cy = center.blockY
+        val cz = center.blockZ
+        val minY = world.minHeight
+        val maxY = world.maxHeight - 1
+
         for (x in -rx..rx) {
-            for (y in yRange) {
-                for (z in -rz..rz) {
-                    val b = center.clone().add(x.toDouble(), y.toDouble(), z.toDouble()).block
+            val bx = cx + x
+            for (z in -rz..rz) {
+                val bz = cz + z
+                if (!world.isChunkLoaded(bx shr 4, bz shr 4)) continue
+                for (y in yRange) {
+                    val by = (cy + y).coerceIn(minY, maxY)
+                    val b = world.getBlockAt(bx, by, bz)
                     if (b.type != Material.BEDROCK && !b.type.isAir) {
                         if (dropItems) b.breakNaturally() else b.type = Material.AIR
                     }
@@ -1240,7 +1366,14 @@ class ActiveWitherFight(
     }
 
     private fun runLater(delay: Long, action: () -> Unit): BukkitTask {
-        val task = Bukkit.getScheduler().runTaskLater(plugin, Runnable(action), delay)
+        lateinit var task: BukkitTask
+        task = Bukkit.getScheduler().runTaskLater(plugin, Runnable {
+            try {
+                if (!isCleanedUp) action()
+            } finally {
+                tasks.remove(task)
+            }
+        }, delay)
         tasks.add(task)
         return task
     }
@@ -1251,8 +1384,15 @@ class ActiveWitherFight(
         return task
     }
 
+    private fun cancelTask(task: BukkitTask?) {
+        if (task == null) return
+        task.cancel()
+        tasks.remove(task)
+    }
+
     private fun cancelAllTasks() {
-        tasks.forEach { it.cancel() }
+        phase1MusicTask = null
+        tasks.toList().forEach { it.cancel() }
         tasks.clear()
     }
 }

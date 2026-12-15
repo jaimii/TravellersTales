@@ -7,6 +7,7 @@ authors: [ JustJamii ]
 softdepend:
   - packetevents
   - DiscordSRV
+  - SkinsRestorer
 permissions:
   travellerstales.admin:
     description: Allows managing Wither's Wrath settings and maintenance commands.

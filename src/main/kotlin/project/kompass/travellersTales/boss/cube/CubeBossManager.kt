@@ -12,6 +12,7 @@ import org.bukkit.inventory.meta.trim.ArmorTrim
 import org.bukkit.inventory.meta.trim.TrimMaterial
 import org.bukkit.inventory.meta.trim.TrimPattern
 import org.bukkit.persistence.PersistentDataType
+import org.bukkit.scheduler.BukkitTask
 import project.kompass.travellersTales.TravellersTales
 import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.mmItem
@@ -21,12 +22,12 @@ class CubeBossManager(private val plugin: TravellersTales) {
 
     private val settingsMap = EnumMap<CubeBossType, CubeBossSettings>(CubeBossType::class.java)
     val activeFights = mutableListOf<ActiveCubeBossFight>()
+    private val ritualTasks = HashSet<BukkitTask>()
 
     init {
         reloadConfig()
         registerSpawnEggRecipes()
 
-        // Re-attach any existing World Slime or Magma Core in loaded worlds on startup/reload
         Bukkit.getScheduler().runTask(plugin, Runnable {
             for (world in Bukkit.getWorlds()) {
                 for (cube in world.getEntitiesByClass(AbstractCubeMob::class.java)) {
@@ -39,7 +40,6 @@ class CubeBossManager(private val plugin: TravellersTales) {
     }
 
     fun reloadConfig() {
-        plugin.reloadConfig()
         for (type in CubeBossType.entries) {
             settingsMap[type] = CubeBossSettings.load(plugin.config, type)
         }
@@ -56,10 +56,6 @@ class CubeBossManager(private val plugin: TravellersTales) {
         return mobId == CubeBossType.WORLD_SLIME.mobId || mobId == CubeBossType.MAGMA_CORE.mobId
     }
 
-    /**
-     * Re-binds a World Slime or Magma Core when its chunk reloads, or restores its
-     * ActiveCubeBossFight from disk if it is not yet in [activeFights].
-     */
     fun rebindOrRestoreCube(cube: AbstractCubeMob): ActiveCubeBossFight? {
         if (!cube.isValid || cube.isDead) return null
 
@@ -76,7 +72,6 @@ class CubeBossManager(private val plugin: TravellersTales) {
         val type = CubeBossType.entries.firstOrNull { it.mobId == mobId } ?: return null
         val settings = getSettings(type)
 
-        // If a Phase 2 twin is already restored for this boss type nearby, attach the second twin to the same fight
         if (cube.size <= settings.phase2Size) {
             val nearbyTwinFight = activeFights.firstOrNull {
                 it.type == type && it.currentPhase == 2 && it.world == cube.world &&
@@ -161,11 +156,12 @@ class CubeBossManager(private val plugin: TravellersTales) {
         world.strikeLightningEffect(spawnLoc)
 
         var tick = 0
-        var ritualTask: org.bukkit.scheduler.BukkitTask? = null
+        lateinit var ritualTask: BukkitTask
         ritualTask = Bukkit.getScheduler().runTaskTimer(plugin, Runnable {
             tick += 2
             if (tick > 40) {
-                ritualTask?.cancel()
+                ritualTask.cancel()
+                ritualTasks.remove(ritualTask)
                 world.createExplosion(spawnLoc, 3.0f, false, false)
                 spawnCubeBoss(spawnLoc, bossType)
                 return@Runnable
@@ -178,6 +174,7 @@ class CubeBossManager(private val plugin: TravellersTales) {
             )
             world.spawnParticle(bossType.accentParticle, spawnLoc.clone().add(0.0, 1.0, 0.0), 15, 1.0, 1.0, 1.0, 0.1)
         }, 0L, 2L)
+        ritualTasks.add(ritualTask)
     }
 
     fun spawnCubeBoss(location: Location, type: CubeBossType): ActiveCubeBossFight {
@@ -211,6 +208,8 @@ class CubeBossManager(private val plugin: TravellersTales) {
     }
 
     fun runFixRoutine() {
+        ritualTasks.toList().forEach { it.cancel() }
+        ritualTasks.clear()
         activeFights.toList().forEach { it.forceCleanup() }
         activeFights.clear()
     }

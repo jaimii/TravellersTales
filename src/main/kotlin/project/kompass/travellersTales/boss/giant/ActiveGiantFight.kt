@@ -3,6 +3,7 @@ package project.kompass.travellersTales.boss.giant
 import org.bukkit.*
 import org.bukkit.attribute.Attribute
 import org.bukkit.block.Block
+import org.bukkit.block.data.BlockData
 import org.bukkit.damage.DamageSource
 import org.bukkit.damage.DamageType
 import org.bukkit.entity.*
@@ -16,6 +17,7 @@ import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.ExperienceUtil
 import project.kompass.travellersTales.util.mm
 import java.util.UUID
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
@@ -29,7 +31,7 @@ class ActiveGiantFight(
     private val useFallbackAi: Boolean
 ) {
     val world: World = giant.world
-    private val tasks = mutableListOf<BukkitTask>()
+    private val tasks = HashSet<BukkitTask>()
     private val spawnOrigin: Location = giant.location.clone()
 
     var isCrawlingOut: Boolean = true
@@ -38,7 +40,12 @@ class ActiveGiantFight(
         private set
 
     private var meleeCooldownTicks: Int = 0
-    private var lastTrampleBlockLoc: Location? = null
+    private var lastTrampleBlockX: Int = Int.MIN_VALUE
+    private var lastTrampleBlockY: Int = Int.MIN_VALUE
+    private var lastTrampleBlockZ: Int = Int.MIN_VALUE
+
+    private var cachedTarget: LivingEntity? = null
+    private var targetScanCooldownTicks: Int = 0
 
     private val bloodDustTransition = Particle.DustTransition(
         Color.fromRGB(165, 5, 5),
@@ -85,7 +92,7 @@ class ActiveGiantFight(
         val buriedLoc = surfaceLoc.clone().subtract(0.0, 11.5, 0.0)
 
         giant.setAI(false)
-        giant.isInvulnerable = true
+        giant.setInvulnerable(true)
         giant.setGravity(false)
         giant.teleport(buriedLoc)
 
@@ -99,11 +106,11 @@ class ActiveGiantFight(
         crawlTask = runTimer(1L, 1L) {
             tick++
             if (!giant.isValid || isDying || tick > 60) {
-                crawlTask?.cancel()
+                cancelTask(crawlTask)
                 if (giant.isValid && !isDying) {
                     giant.teleport(surfaceLoc)
                     giant.setGravity(true)
-                    giant.isInvulnerable = false
+                    giant.setInvulnerable(false)
                     giant.setAI(true)
                     isCrawlingOut = false
                     world.playSound(surfaceLoc, Sound.ENTITY_ZOMBIE_AMBIENT, SoundCategory.HOSTILE, 3.5f, 0.5f)
@@ -133,7 +140,7 @@ class ActiveGiantFight(
 
     private fun scheduleCoreLoops() {
         runTimer(1L, 1L) {
-            if (!giant.isValid || giant.isDead || isCrawlingOut || isDying) return@runTimer
+            if (!giant.isValid || giant.health <= 0.0 || isCrawlingOut || isDying) return@runTimer
 
             if (meleeCooldownTicks > 0) meleeCooldownTicks--
 
@@ -143,14 +150,15 @@ class ActiveGiantFight(
         }
 
         runTimer(5L, 5L) {
-            if (!giant.isValid || giant.isDead || isCrawlingOut || isDying) return@runTimer
+            if (!giant.isValid || giant.health <= 0.0 || isCrawlingOut || isDying) return@runTimer
             tickFoliageAndGrassTrample()
         }
 
         runTimer(20L, 20L) {
-            if (!giant.isValid || giant.isDead || isCrawlingOut || isDying) return@runTimer
+            if (!giant.isValid || giant.health <= 0.0 || isCrawlingOut || isDying) return@runTimer
 
-            if (giant.location.distanceSquared(spawnOrigin) > config.maxCombatDistance * config.maxCombatDistance) {
+            val maxDistSq = config.maxCombatDistance * config.maxCombatDistance
+            if (giant.location.distanceSquared(spawnOrigin) > maxDistSq) {
                 giant.teleport(spawnOrigin)
             }
         }
@@ -162,31 +170,41 @@ class ActiveGiantFight(
 
         val gLoc = giant.location
         val tLoc = target.location
-        val flatDiff = tLoc.toVector().subtract(gLoc.toVector()).setY(0.0)
-        val distSq = flatDiff.lengthSquared()
+        val dx = tLoc.x - gLoc.x
+        val dy = tLoc.y - gLoc.y
+        val dz = tLoc.z - gLoc.z
+        val distSq = dx * dx + dz * dz
 
         if (distSq > 0.01) {
-            val dirLoc = gLoc.clone().setDirection(tLoc.toVector().subtract(gLoc.toVector()))
+            val dirLoc = gLoc.clone().setDirection(Vector(dx, dy, dz))
             giant.setRotation(dirLoc.yaw, dirLoc.pitch.coerceIn(-30f, 30f))
         }
 
         if (distSq > 12.0 && giant.isOnGround) {
+            val invDist = 1.0 / kotlin.math.sqrt(distSq)
+            val normX = dx * invDist
+            val normZ = dz * invDist
             val stepSpeed = (config.movementSpeed * 0.45).coerceAtMost(0.38)
-            val moveVec = flatDiff.clone().normalize().multiply(stepSpeed)
             val currentVel = giant.velocity
 
-            val aheadBlock = gLoc.clone().add(flatDiff.clone().normalize().multiply(2.5)).block
-            val yVel = if (aheadBlock.type.isSolid && aheadBlock.getRelative(0, 2, 0).isPassable) {
-                0.42
+            val aheadX = (gLoc.x + normX * 2.5).toInt()
+            val aheadY = gLoc.blockY
+            val aheadZ = (gLoc.z + normZ * 2.5).toInt()
+            val yVel = if (world.isChunkLoaded(aheadX shr 4, aheadZ shr 4)) {
+                val aheadBlock = world.getBlockAt(aheadX, aheadY, aheadZ)
+                if (aheadBlock.type.isSolid && world.getBlockAt(aheadX, aheadY + 2, aheadZ).isPassable) {
+                    0.42
+                } else {
+                    currentVel.y
+                }
             } else {
                 currentVel.y
             }
 
-            giant.velocity = Vector(moveVec.x, yVel, moveVec.z)
+            giant.velocity = Vector(normX * stepSpeed, yVel, normZ * stepSpeed)
         }
 
-        val vertDist = abs(tLoc.y - gLoc.y)
-        if (distSq <= 23.0 && vertDist <= 6.5 && meleeCooldownTicks <= 0) {
+        if (distSq <= 23.0 && abs(dy) <= 6.5 && meleeCooldownTicks <= 0) {
             meleeCooldownTicks = 25
             giant.swingMainHand()
             world.playSound(gLoc, Sound.ENTITY_ZOMBIE_ATTACK_IRON_DOOR, SoundCategory.HOSTILE, 2.0f, 0.6f)
@@ -200,12 +218,30 @@ class ActiveGiantFight(
 
     private fun tickFoliageAndGrassTrample() {
         val currentLoc = giant.location
-        val center = currentLoc.block
+        val cx = currentLoc.blockX
+        val cy = currentLoc.blockY
+        val cz = currentLoc.blockZ
+
+        // Early-exit before any block lookups if the Giant has not stepped onto a new block
+        if (cx == lastTrampleBlockX && cy == lastTrampleBlockY && cz == lastTrampleBlockZ) {
+            return
+        }
+        lastTrampleBlockX = cx
+        lastTrampleBlockY = cy
+        lastTrampleBlockZ = cz
+
+        val minY = world.minHeight
+        val maxY = world.maxHeight - 1
 
         for (x in -2..2) {
+            val bx = cx + x
             for (z in -2..2) {
-                for (y in -1..0) {
-                    val groundBlock = center.getRelative(x, y, z)
+                val bz = cz + z
+                if (!world.isChunkLoaded(bx shr 4, bz shr 4)) continue
+
+                for (dy in -1..0) {
+                    val by = (cy + dy).coerceIn(minY, maxY)
+                    val groundBlock = world.getBlockAt(bx, by, bz)
                     if (groundBlock.type == Material.GRASS_BLOCK ||
                         groundBlock.type == Material.MYCELIUM ||
                         groundBlock.type == Material.PODZOL
@@ -213,19 +249,10 @@ class ActiveGiantFight(
                         groundBlock.type = Material.DIRT
                     }
                 }
-            }
-        }
 
-        val last = lastTrampleBlockLoc
-        if (last != null && last.blockX == center.x && last.blockY == center.y && last.blockZ == center.z) {
-            return
-        }
-        lastTrampleBlockLoc = center.location
-
-        for (x in -2..2) {
-            for (z in -2..2) {
-                for (y in 0..10) {
-                    val b = center.getRelative(x, y, z)
+                for (dy in 0..10) {
+                    val by = (cy + dy).coerceIn(minY, maxY)
+                    val b = world.getBlockAt(bx, by, bz)
                     if (isBreakableFoliageOrLeaf(b)) {
                         world.spawnParticle(Particle.BLOCK, b.location.add(0.5, 0.5, 0.5), 4, 0.2, 0.2, 0.2, b.blockData)
                         b.breakNaturally()
@@ -261,7 +288,7 @@ class ActiveGiantFight(
 
         giant.health = 1.0
         giant.setAI(false)
-        giant.isInvulnerable = true
+        giant.setInvulnerable(true)
         giant.velocity = Vector(0.0, 0.0, 0.0)
 
         val bloodBlockData = Material.REDSTONE_BLOCK.createBlockData()
@@ -275,15 +302,15 @@ class ActiveGiantFight(
 
         var tick = 0
         var deathTask: BukkitTask? = null
-        deathTask = Bukkit.getScheduler().runTaskTimer(plugin, Runnable {
+        deathTask = runTimer(1L, 1L) {
             tick++
             if (!giant.isValid || tick >= 30) {
-                deathTask?.cancel()
+                cancelTask(deathTask)
                 if (giant.isValid) {
                     lastBaseLoc = giant.location.clone()
                 }
                 detonateGoreClimax(lastBaseLoc, bloodBlockData, fleshBlockData, goreBlockData, rottenFleshStack, boneStack)
-                return@Runnable
+                return@runTimer
             }
 
             lastBaseLoc = giant.location.clone()
@@ -299,52 +326,49 @@ class ActiveGiantFight(
                 world.playSound(bodyLoc, Sound.BLOCK_HONEY_BLOCK_BREAK, SoundCategory.HOSTILE, 3.0f, 0.5f)
                 world.playSound(bodyLoc, Sound.ENTITY_WARDEN_DIG, SoundCategory.HOSTILE, 3.0f, 0.8f)
             }
-        }, 1L, 1L)
+        }
     }
 
     private fun detonateGoreClimax(
         baseLoc: Location,
-        bloodData: org.bukkit.block.data.BlockData,
-        fleshData: org.bukkit.block.data.BlockData,
-        goreData: org.bukkit.block.data.BlockData,
+        bloodData: BlockData,
+        fleshData: BlockData,
+        goreData: BlockData,
         fleshItem: ItemStack,
         boneItem: ItemStack
     ) {
-        val torsoLoc = baseLoc.clone().add(0.0, 5.0, 0.0)
-
-        world.playSound(torsoLoc, Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 4.0f, 0.6f)
-        world.playSound(torsoLoc, Sound.ENTITY_ZOMBIE_BREAK_WOODEN_DOOR, SoundCategory.HOSTILE, 4.0f, 0.5f)
-        world.playSound(torsoLoc, Sound.BLOCK_SLIME_BLOCK_BREAK, SoundCategory.HOSTILE, 4.0f, 0.5f)
-
-        for (yOffset in listOf(2.0, 5.0, 8.0)) {
-            val ruptureLoc = baseLoc.clone().add(0.0, yOffset, 0.0)
-            world.spawnParticle(Particle.BLOCK, ruptureLoc, 140, 2.2, 2.0, 2.2, 0.3, bloodData)
-            world.spawnParticle(Particle.BLOCK, ruptureLoc, 120, 2.2, 2.0, 2.2, 0.3, fleshData)
-            world.spawnParticle(Particle.BLOCK, ruptureLoc, 80, 2.0, 1.8, 2.0, 0.25, goreData)
-            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, ruptureLoc, 150, 2.5, 2.2, 2.5, 0.05, bloodDustTransition)
-            world.spawnParticle(Particle.ITEM, ruptureLoc, 60, 1.8, 1.8, 1.8, 0.35, fleshItem)
-            world.spawnParticle(Particle.ITEM, ruptureLoc, 40, 1.8, 1.8, 1.8, 0.35, boneItem)
-        }
-
-        spawnZombieBurst(torsoLoc, bloodData)
-
-        val drops = listOf(
-            ItemStack(Material.ROTTEN_FLESH, 64),
-            ItemStack(Material.ROTTEN_FLESH, 64),
-            ItemStack(Material.BONE, 64)
-        )
-        drops.forEach { stack ->
-            world.dropItemNaturally(torsoLoc, stack)
-        }
-
-        ExperienceUtil.spawnLevelOrbs(torsoLoc, config.expLevelsDropped, orbCount = 15)
-
         val id = giant.uniqueId
-        forceCleanup(killGiant = true)
-        plugin.giantManager.activeFights.remove(id)
+        try {
+            val torsoLoc = baseLoc.clone().add(0.0, 5.0, 0.0)
+
+            world.playSound(torsoLoc, Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 4.0f, 0.6f)
+            world.playSound(torsoLoc, Sound.ENTITY_ZOMBIE_BREAK_WOODEN_DOOR, SoundCategory.HOSTILE, 4.0f, 0.5f)
+            world.playSound(torsoLoc, Sound.BLOCK_SLIME_BLOCK_BREAK, SoundCategory.HOSTILE, 4.0f, 0.5f)
+
+            for (yOffset in listOf(2.0, 5.0, 8.0)) {
+                val ruptureLoc = baseLoc.clone().add(0.0, yOffset, 0.0)
+                world.spawnParticle(Particle.BLOCK, ruptureLoc, 140, 2.2, 2.0, 2.2, 0.3, bloodData)
+                world.spawnParticle(Particle.BLOCK, ruptureLoc, 120, 2.2, 2.0, 2.2, 0.3, fleshData)
+                world.spawnParticle(Particle.BLOCK, ruptureLoc, 80, 2.0, 1.8, 2.0, 0.25, goreData)
+                world.spawnParticle(Particle.DUST_COLOR_TRANSITION, ruptureLoc, 150, 2.5, 2.2, 2.5, 0.05, bloodDustTransition)
+                world.spawnParticle(Particle.ITEM, ruptureLoc, 60, 1.8, 1.8, 1.8, 0.35, fleshItem)
+                world.spawnParticle(Particle.ITEM, ruptureLoc, 40, 1.8, 1.8, 1.8, 0.35, boneItem)
+            }
+
+            spawnZombieBurst(torsoLoc, bloodData)
+
+            plugin.giantManager.generateDrops().forEach { stack ->
+                world.dropItemNaturally(torsoLoc, stack)
+            }
+
+            ExperienceUtil.spawnLevelOrbs(torsoLoc, config.expLevelsDropped, orbCount = 15)
+        } finally {
+            forceCleanup(killGiant = true)
+            plugin.giantManager.activeFights.remove(id)
+        }
     }
 
-    private fun spawnZombieBurst(origin: Location, bloodData: org.bukkit.block.data.BlockData) {
+    private fun spawnZombieBurst(origin: Location, bloodData: BlockData) {
         val count = Random.nextInt(config.deathZombiesMin, config.deathZombiesMax + 1)
         val zombieTypes = listOf(
             EntityType.ZOMBIE,
@@ -355,7 +379,7 @@ class ActiveGiantFight(
         )
 
         for (i in 0 until count) {
-            val angle = (2.0 * Math.PI * i / count) + Random.nextDouble(-0.2, 0.2)
+            val angle = (2.0 * PI * i / count) + Random.nextDouble(-0.2, 0.2)
             val horizSpeed = Random.nextDouble(0.45, 0.95)
             val launchVec = Vector(cos(angle) * horizSpeed, Random.nextDouble(0.45, 0.85), sin(angle) * horizSpeed)
 
@@ -392,17 +416,48 @@ class ActiveGiantFight(
     private fun resolveTarget(): LivingEntity? {
         huntedPlayerId?.let { id ->
             val p = Bukkit.getPlayer(id)
-            if (p != null && p.isOnline && !p.isDead && p.world == world) {
+            if (p != null && p.isOnline && p.world == world && isValidPlayer(p)) {
                 return p
             }
         }
+
         val current = giant.target
-        if (current != null && current.isValid && !current.isDead) {
+        if (current != null && current.isValid && !current.isDead && current.world == world) {
             if (current !is Player || isValidPlayer(current)) return current
         }
-        return giant.location.getNearbyPlayers(config.followRange)
-            .filter { isValidPlayer(it) }
-            .minByOrNull { it.location.distanceSquared(giant.location) }
+
+        val cached = cachedTarget
+        if (cached != null && cached.isValid && !cached.isDead && cached.world == world) {
+            if (cached !is Player || isValidPlayer(cached)) {
+                if (targetScanCooldownTicks > 0) {
+                    targetScanCooldownTicks--
+                    return cached
+                }
+            }
+        }
+
+        if (targetScanCooldownTicks > 0) {
+            targetScanCooldownTicks--
+            return null
+        }
+
+        targetScanCooldownTicks = 10
+        val gLoc = giant.location
+        val followSq = config.followRange * config.followRange
+        var nearest: Player? = null
+        var bestDistSq = followSq
+
+        for (p in world.players) {
+            if (!isValidPlayer(p)) continue
+            val dSq = p.location.distanceSquared(gLoc)
+            if (dSq <= bestDistSq) {
+                bestDistSq = dSq
+                nearest = p
+            }
+        }
+
+        cachedTarget = nearest
+        return nearest
     }
 
     private fun isValidPlayer(player: Player): Boolean {
@@ -415,8 +470,14 @@ class ActiveGiantFight(
         return task
     }
 
+    private fun cancelTask(task: BukkitTask?) {
+        if (task == null) return
+        task.cancel()
+        tasks.remove(task)
+    }
+
     private fun cancelAllTasks() {
-        tasks.forEach { it.cancel() }
+        tasks.toList().forEach { it.cancel() }
         tasks.clear()
     }
 }

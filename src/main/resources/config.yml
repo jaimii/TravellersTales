@@ -112,18 +112,18 @@ warden:
   max-combat-distance: 256.0
   exp-levels-dropped: 100            # Drops 100 levels of EXP
   grace-period-seconds: 600
-  shrieker-spawn-lock-radius: 32.0
+  shrieker-spawn-lock-radius: 128.0
   sonic-boom-extra-range: 10.0
 
-boss-bar:
-  enabled: true
-  title: "<bold><#0047AB>ᴛʜᴇ ᴡᴀʀᴅᴇɴ</#0047AB></bold>"
-  phase-2-title: "<bold><#003B8E>ᴛʜᴇ ᴡᴀʀᴅᴇɴ</#003B8E></bold>"
-  phase-3-title: "<bold><#002D6E>ᴛʜᴇ ᴡᴀʀᴅᴇɴ</#002D6E></bold>"
-  color: BLUE
-  style: NOTCHED_20
-  radius: 128.0
-  darken-sky: true
+  boss-bar:
+    enabled: true
+    title: "<bold><#0047AB>ᴛʜᴇ ᴡᴀʀᴅᴇɴ</#0047AB></bold>"
+    phase-2-title: "<bold><#003B8E>ᴛʜᴇ ᴡᴀʀᴅᴇɴ</#003B8E></bold>"
+    phase-3-title: "<bold><#002D6E>ᴛʜᴇ ᴡᴀʀᴅᴇɴ</#002D6E></bold>"
+    color: BLUE
+    style: NOTCHED_20
+    radius: 128.0
+    darken-sky: true
 
   phase-1:
     tendril-interval-ticks: 300
@@ -187,6 +187,7 @@ traveller:
     skull-barrage-cooldown-seconds: 14
     swirl-attack-cooldown-seconds: 10
 
+
 # ==============================================================================
 # 5. THE GIANT
 # ==============================================================================
@@ -217,6 +218,7 @@ giant:
   skills:
     death-zombies-min: 6
     death-zombies-max: 12
+
 
 # ==============================================================================
 # 6. DREADNOUGHT GOLEM

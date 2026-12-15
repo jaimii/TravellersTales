@@ -11,6 +11,7 @@ import project.kompass.travellersTales.TravellersTales
 import project.kompass.travellersTales.boss.cube.CubeBossType
 import project.kompass.travellersTales.util.BossKillTracker
 import project.kompass.travellersTales.util.mm
+import kotlin.math.roundToInt
 
 object TravellersTalesCommand {
 
@@ -138,17 +139,7 @@ object TravellersTalesCommand {
             .then(
                 Commands.literal("reload")
                     .executes { ctx ->
-                        plugin.reloadConfig()
-                        plugin.weaponResistanceListener.reloadConfig()
-                        plugin.witherManager.reloadConfig()
-                        plugin.dragonManager.reloadConfig()
-                        plugin.wardenManager.reloadConfig()
-                        plugin.travellerManager.reloadConfig()
-                        plugin.giantManager.reloadConfig()
-                        plugin.dreadnoughtManager.reloadConfig()
-                        plugin.cubeBossManager.reloadConfig()
-                        plugin.herobrineManager.reloadConfig()
-
+                        plugin.reloadAllConfigs()
                         ctx.source.sender.sendMessage(
                             "<bold><gold>[TravellersTales]</gold></bold> <green>All boss configurations and weapon resistances reloaded from config.yml!</green>".mm()
                         )
@@ -185,8 +176,9 @@ object TravellersTalesCommand {
                         val dreadnoughts = plugin.dreadnoughtManager.activeFights.size
                         val cubeBosses = plugin.cubeBossManager.activeFights.size
                         val herobrineAlive = plugin.herobrineManager.isHerobrineActiveAnywhere()
+                        val weaponResEnabled = plugin.weaponResistanceListener.enabled
                         val weaponResOnlyBosses = plugin.weaponResistanceListener.onlyCustomBosses
-                        val weaponResMult = plugin.weaponResistanceListener.damageMultiplier
+                        val weaponResPct = ((1.0 - plugin.weaponResistanceListener.damageMultiplier) * 100.0).roundToInt()
 
                         ctx.source.sender.sendMessage(
                             """
@@ -199,7 +191,7 @@ object TravellersTalesCommand {
                             <gray>Active Dreadnoughts:</gray> <gold>$dreadnoughts</gold>
                             <gray>Active Cube Bosses:</gray> <light_purple>$cubeBosses</light_purple>
                             <gray>Herobrine:</gray> ${if (herobrineAlive) "<red>Active</red>" else "<green>None</green>"}
-                            <gray>Weapon Resistance:</gray> <white>${(1.0 - weaponResMult) * 100}% reduction</white> <gray>(Only Bosses: <white>$weaponResOnlyBosses</white>)</gray>
+                            <gray>Weapon Resistance:</gray> ${if (weaponResEnabled) "<white>$weaponResPct% reduction</white>" else "<red>Disabled</red>"} <gray>(Only Bosses: <white>$weaponResOnlyBosses</white>)</gray>
                             """.trimIndent().mm()
                         )
                         Command.SINGLE_SUCCESS

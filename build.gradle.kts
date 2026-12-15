@@ -11,7 +11,8 @@ description = "The Project: Kompass module for handling custom bosses, vanilla b
 repositories {
     mavenCentral()
     maven("https://repo.papermc.io/repository/maven-public/")
-    maven("https://repo.codemc.io/repository/maven-releases/") // PacketEvents
+    maven("https://repo.codemc.org/repository/maven-releases/") // PacketEvents
+    maven("https://repo.codemc.org/repository/maven-public/")   // SkinsRestorer
     maven("https://nexus.scarsz.me/content/groups/public/")    // DiscordSRV
 }
 
@@ -19,8 +20,8 @@ dependencies {
     compileOnly("io.papermc.paper:paper-api:26.3.build.+")
     compileOnly("com.github.retrooper:packetevents-spigot:2.11.2")
     compileOnly("com.discordsrv:discordsrv:1.29.0")
+    compileOnly("net.skinsrestorer:skinsrestorer-api:15.12.6")
 }
-
     kotlin {
         jvmToolchain(25)
     }

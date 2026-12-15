@@ -3,6 +3,7 @@ package project.kompass.travellersTales.boss.wither
 import org.bukkit.Bukkit
 import org.bukkit.damage.DamageSource
 import org.bukkit.damage.DamageType
+import org.bukkit.entity.Entity
 import org.bukkit.entity.Player
 import org.bukkit.entity.Projectile
 import org.bukkit.entity.Wither
@@ -50,7 +51,10 @@ class WitherListener(
     fun onWitherGeneralDamage(event: EntityDamageEvent) {
         val fight = manager.activeFight ?: return
         if (event.entity.uniqueId != fight.witherId) return
-        (event.entity as? Wither)?.let { fight.rebindWither(it) }
+        val wither = event.entity as? Wither ?: return
+        if (fight.wither !== wither) {
+            fight.rebindWither(wither)
+        }
 
         if (fight.inIntro || fight.inMidpoint) {
             event.isCancelled = true
@@ -61,7 +65,7 @@ class WitherListener(
         if (byEntity != null) {
             val damager = byEntity.damager
             if (damager.uniqueId == fight.witherId ||
-                (damager is Projectile && (damager.shooter as? org.bukkit.entity.Entity)?.uniqueId == fight.witherId)
+                (damager is Projectile && (damager.shooter as? Entity)?.uniqueId == fight.witherId)
             ) {
                 event.isCancelled = true
                 return
@@ -92,7 +96,7 @@ class WitherListener(
 
         if (attackingPlayer != null) {
             Bukkit.getScheduler().runTask(plugin, Runnable {
-                if (!fight.wither.isValid || fight.wither.isDead) return@Runnable
+                if (!fight.wither.isValid || fight.wither.health <= 0.0) return@Runnable
                 fight.checkPhaseTransitions()
             })
         }
@@ -114,7 +118,7 @@ class WitherListener(
 
         if (pdc.has(MobKeys.WITHER_MINION, PersistentDataType.BYTE)) {
             val killer = entity.killer
-            if (killer != null && fight.wither.isValid && !fight.wither.isDead && !fight.inIntro && !fight.inMidpoint) {
+            if (killer != null && fight.wither.isValid && fight.wither.health > 0.0 && !fight.inIntro && !fight.inMidpoint) {
                 val arrowSource = DamageSource.builder(DamageType.ARROW)
                     .withCausingEntity(killer)
                     .withDirectEntity(killer)
@@ -130,10 +134,15 @@ class WitherListener(
 
             val participants = HashSet<Player>()
             entity.killer?.let { participants.add(it) }
-            participants.addAll(entity.location.getNearbyPlayers(64.0))
+            val wLoc = entity.location
+            for (p in entity.world.players) {
+                if (p.location.distanceSquared(wLoc) <= 4096.0) { // 64^2
+                    participants.add(p)
+                }
+            }
             participants.forEach { BossKillTracker.recordBossKill(it, "the_wither") }
 
-            fight.onDeath(entity.location)
+            fight.onDeath(wLoc)
             manager.clearActiveFight(fight)
         }
     }

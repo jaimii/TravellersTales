@@ -5,7 +5,7 @@ import org.bukkit.attribute.Attribute
 import org.bukkit.damage.DamageSource
 import org.bukkit.damage.DamageType
 import org.bukkit.entity.*
-import org.bukkit.inventory.ItemStack
+import org.bukkit.event.entity.EntityDamageByEntityEvent
 import org.bukkit.persistence.PersistentDataType
 import org.bukkit.potion.PotionEffect
 import org.bukkit.potion.PotionEffectType
@@ -15,6 +15,7 @@ import project.kompass.travellersTales.TravellersTales
 import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.mm
 import java.util.UUID
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -27,11 +28,12 @@ class ActiveDreadnoughtFight(
     val world: World
         get() = golem.world
 
-    private val tasks = mutableListOf<BukkitTask>()
+    private val tasks = HashSet<BukkitTask>()
     private var patrolAnchor: Location = golem.location.clone()
 
     var isDying: Boolean = false
         private set
+    private var isCleanedUp: Boolean = false
     private var isPerformingSmash: Boolean = false
     private var lastSmashMillis: Long = 0L
     private var lastBashMillis: Long = 0L
@@ -148,7 +150,7 @@ class ActiveDreadnoughtFight(
         introTask = runTimer(1L, 1L) {
             tick++
             if (!ensureLiveGolem() || isDying || tick > 30) {
-                introTask?.cancel()
+                cancelTask(introTask)
                 return@runTimer
             }
 
@@ -156,7 +158,7 @@ class ActiveDreadnoughtFight(
             val yOffset = (tick / 30.0) * 2.2
             val center = golem.location.add(0.0, yOffset, 0.0)
             for (i in 0 until 12) {
-                val angle = (tick * 0.25) + (i * Math.PI / 6.0)
+                val angle = (tick * 0.25) + (i * PI / 6.0)
                 val pt = center.clone().add(cos(angle) * radius, 0.0, sin(angle) * radius)
                 world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 1, 0.0, 0.0, 0.0, 0.0, beaconCyanGold)
                 if (i % 3 == 0) {
@@ -174,7 +176,7 @@ class ActiveDreadnoughtFight(
         // 1-Tick Loop: Rapid Attack Cadence with Cached Target System
         runTimer(1L, 1L) {
             if (isDying || isPerformingSmash) return@runTimer
-            if (!ensureLiveGolem() || golem.isDead) return@runTimer
+            if (!ensureLiveGolem() || golem.health <= 0.0) return@runTimer
 
             // Always disallow targeting players
             if (golem.target is Player) {
@@ -184,10 +186,11 @@ class ActiveDreadnoughtFight(
             if (fastAttackCooldownTicks > 0) fastAttackCooldownTicks--
 
             // Validate existing cached target
+            val followSq = config.followRange * config.followRange
             val target = cachedTarget
             if (target == null || !target.isValid || target.isDead || !isHostileEnemy(target) ||
                 target.world != world ||
-                target.location.distanceSquared(golem.location) > config.followRange * config.followRange
+                target.location.distanceSquared(golem.location) > followSq
             ) {
                 cachedTarget = null
             }
@@ -218,7 +221,7 @@ class ActiveDreadnoughtFight(
         // 20-Tick (1s) Loop: MaxCombatDistance (256.0), Health Sync, Pursuit & SmashMech Trigger
         runTimer(20L, 20L) {
             if (isDying || isPerformingSmash) return@runTimer
-            if (!ensureLiveGolem() || golem.isDead) return@runTimer
+            if (!ensureLiveGolem() || golem.health <= 0.0) return@runTimer
 
             golem.persistentDataContainer.set(MobKeys.BOSS_CUSTOM_HEALTH, PersistentDataType.DOUBLE, golem.health)
 
@@ -228,8 +231,8 @@ class ActiveDreadnoughtFight(
                 golem.teleport(patrolAnchor)
             }
 
-            val target = cachedTarget ?: resolveHostileTarget() ?: return@runTimer
-            cachedTarget = target
+            // Reuse cached target populated by the 1-tick scanner to avoid redundant entity queries
+            val target = cachedTarget ?: return@runTimer
             golem.target = target
 
             val distSq = golem.location.distanceSquared(target.location)
@@ -247,7 +250,7 @@ class ActiveDreadnoughtFight(
         // 40-Tick (2s) Loop: Audible Passive Beacon Hum & 16x16 Allied Golem Healing Aura
         runTimer(40L, 40L) {
             if (isDying) return@runTimer
-            if (!ensureLiveGolem() || golem.isDead) return@runTimer
+            if (!ensureLiveGolem() || golem.health <= 0.0) return@runTimer
 
             val coreLoc = golem.location.add(0.0, 1.5, 0.0)
             world.playSound(coreLoc, Sound.BLOCK_BEACON_AMBIENT, SoundCategory.NEUTRAL, 3.5f, 1.0f)
@@ -262,8 +265,8 @@ class ActiveDreadnoughtFight(
 
             // Heal all other Iron Golems within a 16x16 radius
             val r = config.healAuraRadius
-            golem.location.getNearbyEntitiesByType(IronGolem::class.java, r, r, r).forEach { allyGolem ->
-                if (allyGolem == golem || !allyGolem.isValid || allyGolem.isDead) return@forEach
+            for (allyGolem in golem.location.getNearbyEntitiesByType(IronGolem::class.java, r, r, r)) {
+                if (allyGolem == golem || !allyGolem.isValid || allyGolem.health <= 0.0) continue
                 allyGolem.addPotionEffect(
                     PotionEffect(PotionEffectType.REGENERATION, 100, 0, true, true, true)
                 )
@@ -303,6 +306,15 @@ class ActiveDreadnoughtFight(
                 return@runLater
             }
 
+            // Do not yank Herobrine out of Phase 0, invulnerable float, or his death ascension
+            if (grabTarget is Mannequin) {
+                val hbFight = plugin.herobrineManager.getFight(grabTarget)
+                if (hbFight != null && (hbFight.currentPhase == 0 || hbFight.isFloatingInvulnerable || hbFight.isDyingAnimation)) {
+                    isPerformingSmash = false
+                    return@runLater
+                }
+            }
+
             golem.swingMainHand()
             golem.velocity = Vector(0.0, 1.0, 0.0)
             world.playSound(golem.location, Sound.ENTITY_IRON_GOLEM_ATTACK, SoundCategory.NEUTRAL, 2.5f, 0.6f)
@@ -313,7 +325,7 @@ class ActiveDreadnoughtFight(
             holdTask = runTimer(1L, 1L) {
                 holdTick++
                 if (!ensureLiveGolem() || isDying) {
-                    holdTask?.cancel()
+                    cancelTask(holdTask)
                     isPerformingSmash = false
                     return@runTimer
                 }
@@ -334,7 +346,7 @@ class ActiveDreadnoughtFight(
                 }
 
                 if (holdTick >= 26) {
-                    holdTask?.cancel()
+                    cancelTask(holdTask)
                     try {
                         executeSlamImpact(grabTarget)
                     } finally {
@@ -351,8 +363,15 @@ class ActiveDreadnoughtFight(
         val slamOrigin = golem.location.clone().add(forward.multiply(1.5))
         slamOrigin.y = golem.location.y
 
-        val groundBlockData = slamOrigin.clone().subtract(0.0, 1.0, 0.0).block.type
-            .takeIf { it.isSolid }?.createBlockData() ?: Material.DIRT.createBlockData()
+        val sbx = slamOrigin.blockX
+        val sby = (slamOrigin.blockY - 1).coerceIn(world.minHeight, world.maxHeight - 1)
+        val sbz = slamOrigin.blockZ
+        val groundBlockData = if (world.isChunkLoaded(sbx shr 4, sbz shr 4)) {
+            world.getBlockAt(sbx, sby, sbz).type.takeIf { it.isSolid }?.createBlockData()
+                ?: Material.DIRT.createBlockData()
+        } else {
+            Material.DIRT.createBlockData()
+        }
 
         val pierceSource = DamageSource.builder(DamageType.SONIC_BOOM)
             .withCausingEntity(golem)
@@ -362,7 +381,6 @@ class ActiveDreadnoughtFight(
         if (grabbedTarget.isValid && !grabbedTarget.isDead) {
             grabbedTarget.teleport(slamOrigin)
             grabbedTarget.damage(config.smashPrimaryDamage, pierceSource) // 50.0 damage
-            // Boosted primary target vertical rebound
             grabbedTarget.velocity = Vector(0.0, 0.85, 0.0)
         }
 
@@ -382,7 +400,7 @@ class ActiveDreadnoughtFight(
             runLater((wave * 2).toLong()) {
                 val points = (r * 10).toInt().coerceAtLeast(16)
                 for (i in 0 until points) {
-                    val angle = 2.0 * Math.PI * i / points
+                    val angle = 2.0 * PI * i / points
                     val pt = slamOrigin.clone().add(cos(angle) * r, 0.25, sin(angle) * r)
                     world.spawnParticle(Particle.BLOCK, pt, 5, 0.2, 0.15, 0.2, 0.1, groundBlockData)
                     if (i % 2 == 0) {
@@ -413,7 +431,7 @@ class ActiveDreadnoughtFight(
     // DREADNOUGHT BASH (20 Hearts Damage + Great Knockback)
     // ========================================================================
 
-    fun onMeleeAttack(target: LivingEntity, event: org.bukkit.event.entity.EntityDamageByEntityEvent) {
+    fun onMeleeAttack(target: LivingEntity, event: EntityDamageByEntityEvent) {
         if (!isHostileEnemy(target)) {
             event.isCancelled = true
             return
@@ -467,7 +485,7 @@ class ActiveDreadnoughtFight(
         golem.clearActivePotionEffects()
         golem.health = 1.0
         golem.setAI(false)
-        golem.isInvulnerable = true
+        golem.setInvulnerable(true)
         golem.velocity = Vector(0.0, 0.0, 0.0)
 
         var lastCoreLoc = golem.location.clone().add(0.0, 1.5, 0.0)
@@ -475,16 +493,16 @@ class ActiveDreadnoughtFight(
 
         var tick = 0
         var deathTask: BukkitTask? = null
-        deathTask = Bukkit.getScheduler().runTaskTimer(plugin, Runnable {
+        deathTask = runTimer(1L, 1L) {
             tick++
-            // If the chunk unloads mid-death-animation or 40 ticks complete, finish climax & removal immediately!
+            // If the chunk unloads mid-death-animation or 40 ticks complete, finish climax & removal immediately
             if (!ensureLiveGolem() || tick >= 40) {
-                deathTask?.cancel()
+                cancelTask(deathTask)
                 if (golem.isValid) {
                     lastCoreLoc = golem.location.clone().add(0.0, 1.5, 0.0)
                 }
                 detonateBeaconCoreClimax(lastCoreLoc)
-                return@Runnable
+                return@runTimer
             }
 
             val currentCore = golem.location.add(0.0, 1.5, 0.0)
@@ -492,7 +510,7 @@ class ActiveDreadnoughtFight(
             val ringRadius = 0.5 + (tick / 40.0) * 2.0
 
             for (i in 0 until 10) {
-                val angle = (tick * 0.3) + (i * Math.PI / 5.0)
+                val angle = (tick * 0.3) + (i * PI / 5.0)
                 val pt = currentCore.clone().add(cos(angle) * ringRadius, sin(tick * 0.2) * 0.5, sin(angle) * ringRadius)
                 world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 1, 0.0, 0.0, 0.0, 0.0, beaconOverloadRed)
                 world.spawnParticle(Particle.END_ROD, pt, 1, 0.02, 0.02, 0.02, 0.01)
@@ -503,7 +521,7 @@ class ActiveDreadnoughtFight(
                 world.playSound(currentCore, Sound.BLOCK_BEACON_DEACTIVATE, SoundCategory.NEUTRAL, 2.5f, pitch)
                 world.playSound(currentCore, Sound.ENTITY_IRON_GOLEM_HURT, SoundCategory.NEUTRAL, 2.5f, pitch)
             }
-        }, 1L, 1L)
+        }
     }
 
     private fun detonateBeaconCoreClimax(coreLoc: Location) {
@@ -519,10 +537,11 @@ class ActiveDreadnoughtFight(
             targetWorld.spawnParticle(Particle.BLOCK, coreLoc, 80, 1.0, 1.2, 1.0, 0.15, Material.BEACON.createBlockData())
             targetWorld.spawnParticle(Particle.BLOCK, coreLoc, 80, 1.0, 1.2, 1.0, 0.15, Material.IRON_BLOCK.createBlockData())
 
-            // Drop 1x Beacon
-            targetWorld.dropItemNaturally(coreLoc, ItemStack(Material.BEACON, 1)) { item ->
-                item.isGlowing = true
-                item.velocity = item.velocity.add(Vector(0.0, 0.25, 0.0))
+            plugin.dreadnoughtManager.generateDrops().forEach { stack ->
+                targetWorld.dropItemNaturally(coreLoc, stack) { item ->
+                    item.isGlowing = true
+                    item.velocity = item.velocity.add(Vector(0.0, 0.25, 0.0))
+                }
             }
         } finally {
             forceCleanup(killGolem = true)
@@ -536,6 +555,17 @@ class ActiveDreadnoughtFight(
 
     fun isHostileEnemy(entity: LivingEntity): Boolean {
         if (entity == golem) return false
+        if (entity is Mannequin) {
+            val pdc = entity.persistentDataContainer
+            if (pdc.get(MobKeys.MOB_ID, PersistentDataType.STRING) == "herobrine") {
+                val hbFight = plugin.herobrineManager.getFight(entity)
+                return hbFight == null || !hbFight.isDyingAnimation
+            }
+            if (pdc.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) {
+                return true
+            }
+            return false
+        }
         if (entity is Player || entity is AbstractVillager || entity is Golem || entity is Animals || entity is Allay) {
             return false
         }
@@ -548,9 +578,10 @@ class ActiveDreadnoughtFight(
         if (current != null && current.isValid && !current.isDead && isHostileEnemy(current)) {
             return current
         }
-        return golem.location.getNearbyLivingEntities(config.followRange)
+        val gLoc = golem.location
+        return gLoc.getNearbyLivingEntities(config.followRange)
             .filter { !it.isDead && isHostileEnemy(it) }
-            .minByOrNull { it.location.distanceSquared(golem.location) }
+            .minByOrNull { it.location.distanceSquared(gLoc) }
     }
 
     fun onDeath() {
@@ -558,6 +589,7 @@ class ActiveDreadnoughtFight(
     }
 
     fun forceCleanup(killGolem: Boolean) {
+        isCleanedUp = true
         cancelAllTasks()
         plugin.bossBarManager.unregisterById(golemId)
         if (killGolem) {
@@ -570,7 +602,14 @@ class ActiveDreadnoughtFight(
     }
 
     private fun runLater(delay: Long, action: () -> Unit): BukkitTask {
-        val task = Bukkit.getScheduler().runTaskLater(plugin, Runnable(action), delay)
+        lateinit var task: BukkitTask
+        task = Bukkit.getScheduler().runTaskLater(plugin, Runnable {
+            try {
+                if (!isCleanedUp) action()
+            } finally {
+                tasks.remove(task)
+            }
+        }, delay)
         tasks.add(task)
         return task
     }
@@ -581,8 +620,14 @@ class ActiveDreadnoughtFight(
         return task
     }
 
+    private fun cancelTask(task: BukkitTask?) {
+        if (task == null) return
+        task.cancel()
+        tasks.remove(task)
+    }
+
     private fun cancelAllTasks() {
-        tasks.forEach { it.cancel() }
+        tasks.toList().forEach { it.cancel() }
         tasks.clear()
     }
 }

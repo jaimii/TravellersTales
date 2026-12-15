@@ -23,23 +23,33 @@ class HerobrineManager(private val plugin: TravellersTales) {
     val activeFights = HashMap<UUID, ActiveHerobrineFight>()
 
     fun reloadConfig() {
-        plugin.reloadConfig()
         config = HerobrineConfig.load(plugin.config)
         activeFights.values.forEach { fight ->
             fight.config = config
         }
     }
 
-    /**
-     * Returns true if a Herobrine boss is currently active in ANY world or dimension on the server.
-     */
     fun isHerobrineActiveAnywhere(): Boolean {
-        return activeFights.values.any { !it.isDeadOrRemoved && !it.mannequin.isDead }
+        return activeFights.values.any { !it.isDeadOrRemoved && it.mannequin.health > 0.0 }
     }
 
     fun isHerobrineEntity(entity: Entity): Boolean {
         return entity is Mannequin &&
                 entity.persistentDataContainer.get(MobKeys.MOB_ID, PersistentDataType.STRING) == "herobrine"
+    }
+
+    fun isNearHerobrineOrMinion(loc: Location): Boolean {
+        val world = loc.world ?: return false
+        for (fight in activeFights.values) {
+            if (fight.isDeadOrRemoved || fight.world != world) continue
+            if (fight.mannequin.isValid && fight.mannequin.location.distanceSquared(loc) <= 576.0) { // 24 blocks
+                return true
+            }
+            if (fight.activeSteves.any { it.mannequin.isValid && it.mannequin.location.distanceSquared(loc) <= 196.0 }) { // 14 blocks
+                return true
+            }
+        }
+        return false
     }
 
     fun rebindHerobrineIfTracked(mannequin: Mannequin): ActiveHerobrineFight? {
@@ -49,12 +59,29 @@ class HerobrineManager(private val plugin: TravellersTales) {
     }
 
     /**
-     * Checks if igniting netherrackBlock completes the Herobrine Shrine:
-     * - Layer Y:   Center NETHERRACK surrounded by 4 cardinal REDSTONE_TORCH blocks
-     * - Layer Y-1: 3x3 ring of 8 GOLD_BLOCKs around a GOLD_BLOCK or MOSSY_COBBLESTONE center
+     * Purges any orphaned Herobrine or Steve Mannequin loaded from a previously unloaded chunk
+     * when no active fight owns it (e.g. leftover from a server crash/restart).
      */
+    fun cleanupOrphanedMannequinIfUnbound(mannequin: Mannequin) {
+        if (isHerobrineEntity(mannequin)) {
+            if (rebindHerobrineIfTracked(mannequin) == null && mannequin.isValid) {
+                mannequin.remove()
+            }
+            return
+        }
+        if (mannequin.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) {
+            val steveCtrl = getFightBySteve(mannequin)?.activeSteves
+                ?.firstOrNull { it.steveId == mannequin.uniqueId }
+            if (steveCtrl != null) {
+                steveCtrl.mannequin = mannequin
+            } else if (mannequin.isValid) {
+                mannequin.remove()
+            }
+        }
+    }
+
     fun tryActivateShrine(netherrackBlock: Block, player: Player): Boolean {
-        if (isHerobrineActiveAnywhere()) {
+        if (!config.enabled || isHerobrineActiveAnywhere()) {
             return false
         }
 
@@ -126,7 +153,7 @@ class HerobrineManager(private val plugin: TravellersTales) {
     }
 
     fun summonHerobrine(location: Location, summonerId: UUID? = null): ActiveHerobrineFight? {
-        if (isHerobrineActiveAnywhere()) return null
+        if (!config.enabled || isHerobrineActiveAnywhere()) return null
         val world = requireNotNull(location.world) { "World cannot be null" }
         val fight = ActiveHerobrineFight(plugin, world, location, config, summonerId)
         fight.start()

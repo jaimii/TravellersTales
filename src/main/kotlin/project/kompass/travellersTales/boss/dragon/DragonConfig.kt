@@ -1,6 +1,7 @@
 package project.kompass.travellersTales.boss.dragon
 
 import net.kyori.adventure.bossbar.BossBar
+import net.kyori.adventure.text.format.NamedTextColor
 import org.bukkit.configuration.file.FileConfiguration
 
 data class DragonConfig(
@@ -9,6 +10,7 @@ data class DragonConfig(
     val followRange: Double,
     val maxCombatDistance: Double,
     val expLevelsDropped: Int,
+    val barEnabled: Boolean,
     val barStyle: BossBar.Overlay,
     val barRadius: Double,
     val darkenSky: Boolean,
@@ -19,6 +21,8 @@ data class DragonConfig(
     val dragonParticleTrail: Boolean,
     val respawnCinematic: Boolean,
     val phaseTitles: Map<DragonPhaseType, String>,
+    val phaseBarColors: Map<DragonPhaseType, BossBar.Color>,
+    val phaseGlowColors: Map<DragonPhaseType, NamedTextColor>,
     val levitationTicks: Int,
     val witherTicks: Int,
     val lifestealMultiplier: Double
@@ -35,9 +39,20 @@ data class DragonConfig(
             val phasesSec = sec?.getConfigurationSection("phases")
 
             val titles = mutableMapOf<DragonPhaseType, String>()
+            val barColors = mutableMapOf<DragonPhaseType, BossBar.Color>()
+            val glowColors = mutableMapOf<DragonPhaseType, NamedTextColor>()
+
             for (type in DragonPhaseType.entries) {
-                val configured = phasesSec?.getConfigurationSection(type.titleKey)?.getString("name")
-                titles[type] = configured ?: type.defaultTitle
+                val pSec = phasesSec?.getConfigurationSection(type.titleKey)
+                titles[type] = pSec?.getString("name") ?: type.defaultTitle
+
+                val barColorName = pSec?.getString("bar-color")
+                barColors[type] = BossBar.Color.entries.firstOrNull { it.name.equals(barColorName, ignoreCase = true) }
+                    ?: type.barColor
+
+                val glowColorName = pSec?.getString("glow-color")
+                glowColors[type] = NamedTextColor.NAMES.value(glowColorName?.lowercase() ?: "")
+                    ?: type.teamColor
             }
 
             val styleInput = barSec?.getString("style", "NOTCHED_20")
@@ -50,9 +65,10 @@ data class DragonConfig(
                 followRange = sec?.getDouble("follow-range", 64.0) ?: 64.0,
                 maxCombatDistance = sec?.getDouble("max-combat-distance", 256.0) ?: 256.0,
                 expLevelsDropped = (sec?.getInt("exp-levels-dropped", 300) ?: 300).coerceAtLeast(0),
+                barEnabled = barSec?.getBoolean("enabled", true) ?: true,
                 barStyle = overlay,
-                barRadius = sec?.getDouble("boss-bar.radius", 256.0) ?: 256.0,
-                darkenSky = sec?.getBoolean("boss-bar.darken-sky", true) ?: true,
+                barRadius = barSec?.getDouble("radius", 256.0) ?: 256.0,
+                darkenSky = barSec?.getBoolean("darken-sky", true) ?: true,
                 antiPearlFarming = sec?.getBoolean("anti-pearl-farming", true) ?: true,
                 cagedTowerPhantoms = sec?.getBoolean("caged-tower-phantoms", true) ?: true,
                 crystalBeaconParticles = sec?.getBoolean("crystal-beacon-particles", true) ?: true,
@@ -60,6 +76,8 @@ data class DragonConfig(
                 dragonParticleTrail = sec?.getBoolean("dragon-particle-trail", true) ?: true,
                 respawnCinematic = sec?.getBoolean("respawn-cinematic", true) ?: true,
                 phaseTitles = titles,
+                phaseBarColors = barColors,
+                phaseGlowColors = glowColors,
                 levitationTicks = phasesSec?.getConfigurationSection("phase-1")?.getInt("levitation-duration-ticks", 600) ?: 600,
                 witherTicks = phasesSec?.getConfigurationSection("phase-2")?.getInt("wither-duration-ticks", 600) ?: 600,
                 lifestealMultiplier = phasesSec?.getConfigurationSection("phase-3")?.getDouble("lifesteal-multiplier", 1.0) ?: 1.0

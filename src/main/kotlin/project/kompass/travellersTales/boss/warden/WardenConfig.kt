@@ -91,7 +91,7 @@ data class WardenConfig(
                 maxCombatDistance = sec?.getDouble("max-combat-distance", 256.0) ?: 256.0,
                 expLevelsDropped = (sec?.getInt("exp-levels-dropped", 100) ?: 100).coerceAtLeast(0),
                 gracePeriodSeconds = (sec?.getLong("grace-period-seconds", 600L) ?: 600L).coerceAtLeast(0L),
-                shriekerSpawnLockRadius = sec?.getDouble("shrieker-spawn-lock-radius", 32.0) ?: 32.0,
+                shriekerSpawnLockRadius = sec?.getDouble("shrieker-spawn-lock-radius", 128.0) ?: 128.0,
                 sonicBoomExtraRange = sec?.getDouble("sonic-boom-extra-range", 10.0) ?: 10.0,
                 bossBar = barSettings,
                 tendrilIntervalTicks = p1Sec?.getLong("tendril-interval-ticks", 300L) ?: 300L,

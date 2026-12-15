@@ -7,17 +7,17 @@ import org.bukkit.Sound
 import org.bukkit.entity.AbstractArrow
 import org.bukkit.entity.Entity
 import org.bukkit.entity.LivingEntity
+import org.bukkit.entity.Mannequin
 import org.bukkit.entity.Player
 import org.bukkit.entity.Projectile
-import org.bukkit.entity.WitherSkeleton
 import org.bukkit.entity.WitherSkull
 import org.bukkit.event.EventHandler
 import org.bukkit.event.EventPriority
 import org.bukkit.event.Listener
 import org.bukkit.event.entity.EntityDamageByEntityEvent
+import org.bukkit.event.entity.EntityDamageEvent
 import org.bukkit.event.entity.EntityDeathEvent
 import org.bukkit.event.entity.EntityExplodeEvent
-import org.bukkit.event.entity.EntityTargetLivingEntityEvent
 import org.bukkit.event.entity.PlayerDeathEvent
 import org.bukkit.event.entity.ProjectileHitEvent
 import org.bukkit.event.player.PlayerInteractEvent
@@ -51,13 +51,16 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     fun onPlayerQuit(event: PlayerQuitEvent) {
-        val fight = manager.getFightHuntingPlayer(event.player.uniqueId) ?: return
+        val playerId = event.player.uniqueId
+        manager.removePlayerActivity(playerId)
+        if (manager.activeFights.isEmpty()) return
+        val fight = manager.getFightHuntingPlayer(playerId) ?: return
         manager.handlePlayerEscaped(fight)
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onPlayerMove(event: PlayerMoveEvent) {
-        if (event.hasChangedPosition() || event.hasChangedOrientation()) {
+        if (event.hasChangedBlock()) {
             manager.recordPlayerActivity(event.player)
         }
     }
@@ -72,29 +75,41 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
         manager.recordPlayerActivity(event.player)
     }
 
-    // Prevents The Traveller from acquiring an attack target unless provoked
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
-    fun onTravellerTarget(event: EntityTargetLivingEntityEvent) {
-        val fight = manager.getFight(event.entity) ?: return
-        if (!fight.isProvoked && event.target is Player) {
+    fun onTravellerEnvironmentDamage(event: EntityDamageEvent) {
+        if (manager.activeFights.isEmpty()) return
+        if (event.cause != EntityDamageEvent.DamageCause.FALL &&
+            event.cause != EntityDamageEvent.DamageCause.WITHER
+        ) {
+            return
+        }
+        if (manager.getFight(event.entity) != null) {
             event.isCancelled = true
-            event.target = null
         }
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onTravellerCombat(event: EntityDamageByEntityEvent) {
+        if (manager.activeFights.isEmpty()) return
+
         // Case 1: The Traveller takes damage -> Provokes him immediately
         val damagedFight = manager.getFight(event.entity)
         if (damagedFight != null) {
             val rawDamager = event.damager
+
+            if (rawDamager == damagedFight.entity ||
+                (rawDamager is Projectile && rawDamager.shooter == damagedFight.entity)
+            ) {
+                event.isCancelled = true
+                return
+            }
+
             val attacker: LivingEntity? = when (rawDamager) {
                 is LivingEntity -> rawDamager
                 is Projectile -> rawDamager.shooter as? LivingEntity
                 else -> null
             }
 
-            // Arrow Handling (75% reduction + 35% shield deflection if not piercing)
             if (rawDamager is AbstractArrow) {
                 if (damagedFight.isShieldActive() && isFrontalHit(damagedFight.entity, rawDamager)) {
                     if (rawDamager.pierceLevel == 0 && Random.nextDouble() < damagedFight.config.shieldBlockChance) {
@@ -111,7 +126,6 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
                 event.damage *= (1.0 - damagedFight.config.arrowDamageReduction)
             }
 
-            // Axe Guard Break & Immediate Retaliatory Shield Bash
             if (attacker != null && isAxeAttack(attacker) && isFrontalHit(damagedFight.entity, attacker)) {
                 if (damagedFight.isShieldActive()) {
                     damagedFight.disableShield(damagedFight.config.shieldDisableTicks)
@@ -155,10 +169,11 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onHomingSkullImpact(event: ProjectileHitEvent) {
+        if (manager.activeFights.isEmpty()) return
         val skull = event.entity as? WitherSkull ?: return
         if (!skull.persistentDataContainer.has(MobKeys.TRAVELLER_PROJECTILE, PersistentDataType.BYTE)) return
 
-        val shooter = skull.shooter as? WitherSkeleton ?: return
+        val shooter = skull.shooter as? Mannequin ?: return
         val fight = manager.getFight(shooter) ?: return
 
         fight.detonateHomingSkull(skull.location)
@@ -167,6 +182,7 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onHomingSkullBlockExplode(event: EntityExplodeEvent) {
+        if (manager.activeFights.isEmpty()) return
         val skull = event.entity as? WitherSkull ?: return
         if (skull.persistentDataContainer.has(MobKeys.TRAVELLER_PROJECTILE, PersistentDataType.BYTE)) {
             event.blockList().clear()
@@ -175,12 +191,13 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
 
     @EventHandler(priority = EventPriority.NORMAL)
     fun onPlayerDeath(event: PlayerDeathEvent) {
+        if (manager.activeFights.isEmpty()) return
         val player = event.player
         val lastDamage = player.lastDamageCause as? EntityDamageByEntityEvent
 
         val killerFight: ActiveTravellerFight? = when (val damager = lastDamage?.damager) {
-            is WitherSkeleton -> manager.getFight(damager)
-            is Projectile -> (damager.shooter as? WitherSkeleton)?.let { manager.getFight(it) }
+            is Mannequin -> manager.getFight(damager)
+            is Projectile -> (damager.shooter as? Mannequin)?.let { manager.getFight(it) }
             else -> null
         } ?: manager.getFightHuntingPlayer(player.uniqueId)
 
@@ -191,6 +208,7 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
 
     @EventHandler(priority = EventPriority.NORMAL)
     fun onTravellerDeath(event: EntityDeathEvent) {
+        if (manager.activeFights.isEmpty()) return
         val entity = event.entity
         val fight = manager.getFight(entity) ?: return
 
@@ -198,7 +216,6 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
         event.drops.clear()
         event.drops.addAll(manager.generateDrops())
 
-        // Drop configured EXP levels (Default: 50 Levels)
         event.droppedExp = 0
         ExperienceUtil.spawnLevelOrbs(
             entity.location.add(0.0, 0.5, 0.0),

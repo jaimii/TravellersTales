@@ -51,10 +51,12 @@ class CubeBossListener(
             else -> raw
         }
 
-        val killedByBossOrMinion = (damager != null && isBossOrMinionEntity(damager)) ||
+        val killedByDirectBoss = damager != null && isBossOrMinionEntity(damager)
+        val killedNearActiveBoss = !killedByDirectBoss &&
+                hasAnyActiveBossInWorld(player.world) &&
                 player.location.getNearbyLivingEntities(48.0).any { isBossOrMinionEntity(it) }
 
-        if (killedByBossOrMinion) {
+        if (killedByDirectBoss || killedNearActiveBoss) {
             plugin.travellerManager.deferNaturalBossesForThreeDays(player)
         }
     }
@@ -70,8 +72,24 @@ class CubeBossListener(
 
         val participants = HashSet<Player>()
         entity.killer?.let { participants.add(it) }
-        participants.addAll(entity.location.getNearbyPlayers(64.0))
+        val eLoc = entity.location
+        for (p in entity.world.players) {
+            if (p.location.distanceSquared(eLoc) <= 4096.0) { // 64^2
+                participants.add(p)
+            }
+        }
         participants.forEach { plugin.travellerManager.deferNaturalBossesForThreeDays(it) }
+    }
+
+    private fun hasAnyActiveBossInWorld(world: World): Boolean {
+        return plugin.witherManager.activeFight?.world == world ||
+                plugin.dragonManager.activeFight?.world == world ||
+                plugin.wardenManager.activeFights.values.any { it.world == world } ||
+                plugin.travellerManager.activeFights.values.any { it.world == world } ||
+                plugin.giantManager.activeFights.values.any { it.world == world } ||
+                plugin.dreadnoughtManager.activeFights.values.any { it.world == world } ||
+                plugin.cubeBossManager.activeFights.any { it.world == world } ||
+                plugin.herobrineManager.activeFights.values.any { it.world == world }
     }
 
     private fun isBossOrMinionEntity(entity: Entity): Boolean {
@@ -140,7 +158,6 @@ class CubeBossListener(
         val entity = event.entity
         val dmgType = event.damageSource.damageType
 
-        // A. Boss Fall Damage Immunity
         if (entity is AbstractCubeMob && dmgType == DamageType.FALL) {
             if (manager.getFightByEntity(entity) != null) {
                 event.isCancelled = true
@@ -148,7 +165,6 @@ class CubeBossListener(
             }
         }
 
-        // B. Player Special Boots Immunities & Bouncy Boots Rebound
         val player = entity as? Player ?: return
         val bootsType = manager.getEquippedSpecialBootsType(player) ?: return
 
@@ -215,25 +231,34 @@ class CubeBossListener(
             player.fireTicks = 0
         }
 
-        val centerBlock = to.block
         val world = player.world
+        val cx = to.blockX
+        val cy = to.blockY
+        val cz = to.blockZ
+        val minY = world.minHeight
+        val maxY = world.maxHeight - 1
         var convertedAny = false
 
         for (dx in -2..2) {
+            val bx = cx + dx
             for (dz in -2..2) {
                 if ((dx * dx + dz * dz) > 5) continue
+                val bz = cz + dz
+                if (!world.isChunkLoaded(bx shr 4, bz shr 4)) continue
+
                 for (dy in -1..0) {
-                    val b = centerBlock.getRelative(dx, dy, dz)
+                    val by = (cy + dy).coerceIn(minY, maxY)
+                    val b = world.getBlockAt(bx, by, bz)
                     when (b.type) {
                         Material.LAVA -> {
                             b.type = Material.MAGMA_BLOCK
                             convertedAny = true
-                            world.spawnParticle(Particle.LARGE_SMOKE, b.location.add(0.5, 1.0, 0.5), 2, 0.2, 0.1, 0.2, 0.0)
+                            world.spawnParticle(Particle.LARGE_SMOKE, Location(world, bx + 0.5, by + 1.0, bz + 0.5), 2, 0.2, 0.1, 0.2, 0.0)
                         }
                         Material.WATER, Material.BUBBLE_COLUMN -> {
                             b.type = Material.STONE
                             convertedAny = true
-                            world.spawnParticle(Particle.LARGE_SMOKE, b.location.add(0.5, 1.0, 0.5), 2, 0.2, 0.1, 0.2, 0.0)
+                            world.spawnParticle(Particle.LARGE_SMOKE, Location(world, bx + 0.5, by + 1.0, bz + 0.5), 2, 0.2, 0.1, 0.2, 0.0)
                         }
                         else -> {}
                     }

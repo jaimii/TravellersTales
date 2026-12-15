@@ -15,7 +15,7 @@ import org.bukkit.event.entity.CreatureSpawnEvent
 import org.bukkit.event.entity.EntityDamageByEntityEvent
 import org.bukkit.event.entity.EntityDamageEvent
 import org.bukkit.event.entity.EntityDeathEvent
-import org.bukkit.event.entity.EntityExplodeEvent
+import org.bukkit.event.entity.EntityTargetLivingEntityEvent
 import org.bukkit.event.entity.PlayerDeathEvent
 import org.bukkit.event.entity.ProjectileHitEvent
 import org.bukkit.event.player.PlayerJoinEvent
@@ -57,13 +57,12 @@ class HerobrineListener(
     fun onEntitiesLoad(event: EntitiesLoadEvent) {
         for (entity in event.entities) {
             if (entity is Mannequin) {
-                if (manager.isHerobrineEntity(entity)) {
-                    manager.rebindHerobrineIfTracked(entity)
-                } else if (entity.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) {
-                    manager.getFightBySteve(entity)?.activeSteves
-                        ?.firstOrNull { it.steveId == entity.uniqueId }
-                        ?.mannequin = entity
-                }
+                manager.cleanupOrphanedMannequinIfUnbound(entity)
+            } else if (entity is Trident &&
+                entity.persistentDataContainer.has(MobKeys.HEROBRINE_TRIDENT, PersistentDataType.BYTE) &&
+                !manager.isHerobrineActiveAnywhere()
+            ) {
+                entity.remove()
             }
         }
     }
@@ -130,7 +129,12 @@ class HerobrineListener(
     private fun awardBossKillToParticipants(bossEntity: LivingEntity, bossId: String) {
         val participants = HashSet<Player>()
         bossEntity.killer?.let { participants.add(it) }
-        participants.addAll(bossEntity.location.getNearbyPlayers(64.0))
+        val bLoc = bossEntity.location
+        for (player in bossEntity.world.players) {
+            if (player.location.distanceSquared(bLoc) <= 4096.0) { // 64^2
+                participants.add(player)
+            }
+        }
 
         for (player in participants) {
             BossKillTracker.recordBossKill(player, bossId)
@@ -138,98 +142,93 @@ class HerobrineListener(
     }
 
     // ========================================================================
-    // 3. PROJECTILES: TRIDENT STUN, SHIELD-BLOCKABLE WITHER SKULLS & REFLECTIONS
+    // 3. MOB FEAR TARGETING GUARD (ALL NON-GOLEM MOBS FLEE HEROBRINE & STEVES)
     // ========================================================================
 
-    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
-    fun onHerobrineSkullBlockExplode(event: EntityExplodeEvent) {
-        val skull = event.entity as? WitherSkull ?: return
-        if (skull.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) {
-            event.blockList().clear()
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    fun onMobTargetNearHerobrine(event: EntityTargetLivingEntityEvent) {
+        val mob = event.entity as? Mob ?: return
+        val target = event.target ?: return
+
+        // Iron Golems (including Dreadnought) are NOT scared and actively attack Herobrine/Steves
+        if (mob is IronGolem) return
+
+        val pdc = mob.persistentDataContainer
+        if (mob is Boss || mob is Warden ||
+            pdc.has(MobKeys.MOB_ID, PersistentDataType.STRING) ||
+            pdc.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)
+        ) {
+            return
         }
-    }
 
-    /**
-     * Allows players to block Herobrine's Wither Skulls with a raised shield!
-     */
-    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
-    fun onPlayerDamagedByHerobrineSkull(event: EntityDamageByEntityEvent) {
-        val player = event.entity as? Player ?: return
-        val skull = event.damager as? WitherSkull ?: return
-        if (!skull.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) return
-
-        if (player.isBlocking && isFrontalHit(player, skull)) {
+        if (manager.isHerobrineEntity(target) ||
+            target.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE) ||
+            manager.isNearHerobrineOrMinion(mob.location)
+        ) {
             event.isCancelled = true
-            player.world.playSound(player.location, Sound.ITEM_SHIELD_BLOCK, SoundCategory.PLAYERS, 1.5f, 1.0f)
-            player.world.spawnParticle(Particle.CRIT, player.eyeLocation, 10, 0.25, 0.25, 0.25, 0.1)
-            val push = player.location.toVector().subtract(skull.location.toVector()).setY(0.0)
-            if (push.lengthSquared() > 1e-4) push.normalize()
-            player.velocity = player.velocity.add(push.multiply(0.35).setY(0.15))
-            skull.remove()
+            event.target = null
         }
     }
+
+    // ========================================================================
+    // 4. PROJECTILES: CHANNELING TRIDENT STUN, TRIDENT DOME & REFLECTIONS
+    // ========================================================================
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun onProjectileHit(event: ProjectileHitEvent) {
         val projectile = event.entity
 
-        // A. Herobrine's Thrown Channeling Trident Hits Ground or Player -> Lightning Strike + Stun!
-        if (projectile is Trident && projectile.persistentDataContainer.has(MobKeys.HEROBRINE_TRIDENT, PersistentDataType.BYTE)) {
-            val shooter = projectile.shooter as? Mannequin ?: return
-            val fight = manager.getFight(shooter) ?: return
+        // A. Herobrine's Tridents (Type 1 = Channeling Stun Trident, Type 2 = Dome Homing Trident)
+        val tridentMode = if (projectile is Trident) {
+            projectile.persistentDataContainer.get(MobKeys.HEROBRINE_TRIDENT, PersistentDataType.BYTE)
+        } else null
 
-            val impactLoc = event.hitEntity?.location ?: projectile.location
-            impactLoc.world?.strikeLightningEffect(impactLoc)
-            impactLoc.world?.playSound(impactLoc, Sound.ITEM_TRIDENT_THUNDER, SoundCategory.HOSTILE, 3.0f, 1.0f)
-
-            val hitPlayer = event.hitEntity as? Player
-            if (hitPlayer != null && !hitPlayer.isDead) {
-                handleHerobrineTridentHitPlayer(fight, projectile, hitPlayer)
-            } else {
-                impactLoc.getNearbyPlayers(2.0)
-                    .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-                    .forEach { handleHerobrineTridentHitPlayer(fight, projectile, it) }
-            }
-
-            projectile.remove()
-            return
-        }
-
-        // B. Herobrine's Homing Wither Skulls -> Shield-Blockable, or Lightning Animation on Hit!
-        if (projectile is WitherSkull && projectile.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) {
-            val hitEnt = event.hitEntity
-            if (hitEnt is Mannequin && (manager.getFight(hitEnt) != null || hitEnt.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE))) {
+        if (projectile is Trident && tridentMode != null) {
+            if ("hb_dome_charging" in projectile.scoreboardTags) {
                 event.isCancelled = true
                 return
             }
 
-            val impactLoc = hitEnt?.location ?: projectile.location
-            val hitPlayer = (hitEnt as? Player)
-                ?: impactLoc.getNearbyPlayers(2.4).firstOrNull { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
+            val shooter = projectile.shooter as? Mannequin ?: return
+            val fight = manager.getFight(shooter) ?: return
 
-            if (hitPlayer != null) {
-                // If player is blocking with a shield facing the skull, deflect it without lightning or damage!
-                if (hitPlayer.isBlocking && isFrontalHit(hitPlayer, projectile)) {
-                    event.isCancelled = true
-                    hitPlayer.world.playSound(hitPlayer.location, Sound.ITEM_SHIELD_BLOCK, SoundCategory.PLAYERS, 1.5f, 1.0f)
-                    hitPlayer.world.spawnParticle(Particle.CRIT, projectile.location, 12, 0.25, 0.25, 0.25, 0.1)
-                    val push = hitPlayer.location.toVector().subtract(projectile.location.toVector()).setY(0.0)
-                    if (push.lengthSquared() > 1e-4) push.normalize()
-                    hitPlayer.velocity = hitPlayer.velocity.add(push.multiply(0.35).setY(0.15))
-                    projectile.remove()
-                    return
+            val hitEntity = event.hitEntity
+            if (hitEntity is Mannequin && (manager.getFight(hitEntity) != null || hitEntity.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE))) {
+                event.isCancelled = true
+                return
+            }
+
+            event.isCancelled = true
+
+            if (hitEntity is IronGolem) {
+                fight.damageOrKillGolem(hitEntity)
+                projectile.remove()
+                return
+            }
+
+            if (tridentMode == 2.toByte()) {
+                handleHerobrineDomeTridentImpact(fight, projectile, hitEntity)
+            } else {
+                val impactLoc = hitEntity?.location ?: projectile.location
+                impactLoc.world?.strikeLightningEffect(impactLoc)
+                impactLoc.world?.playSound(impactLoc, Sound.ITEM_TRIDENT_THUNDER, SoundCategory.HOSTILE, 3.0f, 1.0f)
+
+                val hitPlayer = hitEntity as? Player
+                if (hitPlayer != null && !hitPlayer.isDead) {
+                    handleHerobrineTridentHitPlayer(fight, projectile, hitPlayer)
+                } else {
+                    impactLoc.getNearbyPlayers(2.0)
+                        .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
+                        .forEach { handleHerobrineTridentHitPlayer(fight, projectile, it) }
                 }
-
-                // Unblocked hit: strike lightning animation!
-                impactLoc.world?.strikeLightningEffect(hitPlayer.location)
-                impactLoc.world?.playSound(hitPlayer.location, Sound.ENTITY_LIGHTNING_BOLT_THUNDER, SoundCategory.HOSTILE, 2.0f, 1.1f)
+                projectile.remove()
             }
             return
         }
 
         val hitEntity = event.hitEntity as? Mannequin ?: return
 
-        // C. Friendly fire filter between Herobrine and his Steves
+        // B. Friendly fire filter between Herobrine and his Steves
         val shooter = projectile.shooter
         if (shooter is Mannequin) {
             val shooterIsAllied = manager.getFight(shooter) != null ||
@@ -246,7 +245,7 @@ class HerobrineListener(
         val fight = manager.getFight(hitEntity) ?: return
         if (projectile.shooter == fight.mannequin) return
 
-        // D. Herobrine ALWAYS reflects Wind Charges & Fireballs back at the shooter!
+        // C. Herobrine ALWAYS reflects Wind Charges & Fireballs back at the shooter!
         if (projectile is Fireball || projectile is AbstractWindCharge) {
             event.isCancelled = true
             fight.mannequin.swingMainHand()
@@ -259,7 +258,7 @@ class HerobrineListener(
 
         val arrowOrTrident = projectile as? AbstractArrow ?: return
 
-        // E. Herobrine ALWAYS parries Trident projectiles back at the shooter!
+        // D. Herobrine ALWAYS parries Trident projectiles back at the shooter!
         if (arrowOrTrident is Trident) {
             event.isCancelled = true
             fight.mannequin.swingMainHand()
@@ -270,11 +269,40 @@ class HerobrineListener(
             return
         }
 
-        // F. Reflect all Arrow types (Normal, Tipped, Spectral) while floating invulnerable
+        // E. Reflect all Arrow types (Normal, Tipped, Spectral) while floating invulnerable
         if (fight.isFloatingInvulnerable) {
             event.isCancelled = true
             reflectProjectileBackToShooter(fight.mannequin, arrowOrTrident)
         }
+    }
+
+    private fun handleHerobrineDomeTridentImpact(fight: ActiveHerobrineFight, trident: Trident, hitEntity: Entity?) {
+        val impactLoc = hitEntity?.location ?: trident.location
+        val hitPlayer = (hitEntity as? Player)
+            ?: impactLoc.getNearbyPlayers(1.6).firstOrNull { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
+
+        if (hitPlayer != null) {
+            if (hitPlayer.isBlocking && isFrontalHit(hitPlayer, trident)) {
+                hitPlayer.world.playSound(hitPlayer.location, Sound.ITEM_SHIELD_BLOCK, SoundCategory.PLAYERS, 1.5f, 1.0f)
+                hitPlayer.world.spawnParticle(Particle.CRIT, trident.location, 12, 0.25, 0.25, 0.25, 0.1)
+                val push = hitPlayer.location.toVector().subtract(trident.location.toVector()).setY(0.0)
+                if (push.lengthSquared() > 1e-4) push.normalize()
+                hitPlayer.velocity = hitPlayer.velocity.add(push.multiply(0.35).setY(0.15))
+            } else {
+                impactLoc.world?.strikeLightningEffect(hitPlayer.location)
+                impactLoc.world?.playSound(hitPlayer.location, Sound.ITEM_TRIDENT_THUNDER, SoundCategory.HOSTILE, 2.0f, 1.1f)
+                val tridentSource = DamageSource.builder(DamageType.TRIDENT)
+                    .withCausingEntity(fight.mannequin)
+                    .withDirectEntity(trident)
+                    .build()
+                hitPlayer.damage(6.0, tridentSource)
+            }
+        } else {
+            impactLoc.world?.playSound(impactLoc, Sound.ITEM_TRIDENT_HIT_GROUND, SoundCategory.HOSTILE, 1.4f, 1.1f)
+            impactLoc.world?.spawnParticle(Particle.ELECTRIC_SPARK, impactLoc, 10, 0.2, 0.2, 0.2, 0.05)
+        }
+
+        trident.remove()
     }
 
     private fun handleHerobrineTridentHitPlayer(fight: ActiveHerobrineFight, trident: Trident, player: Player) {
@@ -392,7 +420,7 @@ class HerobrineListener(
     }
 
     // ========================================================================
-    // 4. STEVE 35% MELEE SHIELD BLOCK & STUN + HEROBRINE COMBAT & MELEE BLINK
+    // 5. STEVE 35% MELEE SHIELD BLOCK & STUN + HEROBRINE COMBAT & MELEE BLINK
     // ========================================================================
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
@@ -455,7 +483,7 @@ class HerobrineListener(
         }
     }
 
-    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun onHerobrineDamaged(event: EntityDamageEvent) {
         val mannequin = event.entity as? Mannequin ?: return
 
@@ -498,22 +526,30 @@ class HerobrineListener(
         }
 
         val rawDamager = (event as? EntityDamageByEntityEvent)?.damager
-        val wasDirectMeleeHit = rawDamager is Player
+        val wasDirectPlayerMelee = rawDamager is Player
         val attacker: Player? = when (rawDamager) {
             is Player -> rawDamager
             is Projectile -> rawDamager.shooter as? Player
             else -> null
         }
+        val killerEntity: Entity? = when (rawDamager) {
+            is Projectile -> (rawDamager.shooter as? Entity) ?: rawDamager
+            else -> rawDamager
+        }
 
         if (fight.currentPhase == 0) {
             event.damage = 0.0
+            if (rawDamager is IronGolem) {
+                fight.retaliateAgainstGolem(rawDamager)
+                return
+            }
             fight.awakenPhase1(attacker)
             return
         }
 
         if (mannequin.health - event.finalDamage <= 0.0) {
             event.damage = 0.0
-            fight.triggerDeathAnimation(attacker)
+            fight.triggerDeathAnimation(killerEntity)
             return
         }
 
@@ -521,8 +557,10 @@ class HerobrineListener(
         Bukkit.getScheduler().runTask(plugin, Runnable {
             if (!fight.isDeadOrRemoved && !fight.isDyingAnimation && fight.mannequin.isValid && !fight.mannequin.isDead) {
                 fight.onDamaged(finalDmg, attacker)
-                if (wasDirectMeleeHit && attacker != null) {
+                if (wasDirectPlayerMelee && attacker != null) {
                     fight.tryCombatMeleeBlink(attacker)
+                } else if (rawDamager is IronGolem && rawDamager.isValid && !rawDamager.isDead) {
+                    fight.retaliateAgainstGolem(rawDamager)
                 }
             }
         })
@@ -538,7 +576,7 @@ class HerobrineListener(
     }
 
     // ========================================================================
-    // 5. "THE HERO'S TUNNELER" 3x3 MINING HANDLER (PDC-PERSISTENT)
+    // 6. "THE HERO'S TUNNELER" 3x3 MINING HANDLER (PDC-PERSISTENT)
     // ========================================================================
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
@@ -582,7 +620,7 @@ class HerobrineListener(
     }
 
     // ========================================================================
-    // 6. TABLIST SYNC, PLAYER DEATHS & MINION/HEROBRINE DEATH
+    // 7. TABLIST SYNC, PLAYER DEATHS & MINION/HEROBRINE DEATH
     // ========================================================================
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -633,15 +671,12 @@ class HerobrineListener(
         event.droppedExp = 0
 
         if (!fight.isDyingAnimation) {
-            val killer: Player? = entity.killer ?: run {
-                val lastDmg = entity.lastDamageCause as? EntityDamageByEntityEvent
-                when (val d = lastDmg?.damager) {
-                    is Player -> d
-                    is Projectile -> d.shooter as? Player
-                    else -> null
-                }
+            val lastDmg = entity.lastDamageCause as? EntityDamageByEntityEvent
+            val killerEntity: Entity? = entity.killer ?: when (val d = lastDmg?.damager) {
+                is Projectile -> (d.shooter as? Entity) ?: d
+                else -> d
             }
-            fight.onKilledByPlayer(killer)
+            fight.completeImmediateDeathFromEntityDeathEvent(killerEntity)
         }
     }
 }

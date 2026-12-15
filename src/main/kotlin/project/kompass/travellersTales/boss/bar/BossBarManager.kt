@@ -29,6 +29,7 @@ class BossBarManager : Listener {
     )
 
     private val activeBars = HashMap<UUID, TrackedBossBar>()
+    private val scratchTargetIds = HashSet<UUID>()
 
     companion object {
         private const val TICK_PERIOD = 10L
@@ -172,8 +173,6 @@ class BossBarManager : Listener {
             val tracked = activeBars[bossId] ?: continue
             var boss = tracked.boss
 
-            // NOTE: In Paper, CraftEntity#isDead() returns true when a chunk unloads (RemovalReason.UNLOADED_TO_CHUNK)!
-            // Only unregister if health <= 0.0; if !boss.isValid, keep the bar and wait for the chunk to reload!
             if (boss.health <= 0.0) {
                 unregisterById(bossId)
                 continue
@@ -189,8 +188,7 @@ class BossBarManager : Listener {
                     tracked.boss = live
                     boss = live
                 } else {
-                    // Chunk is currently unloaded: hide bar from viewers temporarily without deleting it!
-                    syncBarPlayers(tracked, emptySet())
+                    clearBarViewers(tracked)
                     continue
                 }
             }
@@ -217,33 +215,33 @@ class BossBarManager : Listener {
         val bossLoc = boss.location
         val radiusSq = tracked.settings.radiusSquared
 
-        val targetPlayers = HashSet<Player>()
+        scratchTargetIds.clear()
         for (player in bossWorld.players) {
             if (player.world != bossWorld) continue
             if (player.location.distanceSquared(bossLoc) <= radiusSq) {
-                targetPlayers.add(player)
+                val pid = player.uniqueId
+                scratchTargetIds.add(pid)
+                if (tracked.viewers.add(pid)) {
+                    player.showBossBar(tracked.bar)
+                }
             }
         }
-
-        syncBarPlayers(tracked, targetPlayers)
-    }
-
-    private fun syncBarPlayers(tracked: TrackedBossBar, targetPlayers: Set<Player>) {
-        val targetIds = targetPlayers.mapTo(HashSet(targetPlayers.size)) { it.uniqueId }
 
         val iterator = tracked.viewers.iterator()
         while (iterator.hasNext()) {
             val currentId = iterator.next()
-            if (currentId !in targetIds) {
+            if (currentId !in scratchTargetIds) {
                 Bukkit.getPlayer(currentId)?.hideBossBar(tracked.bar)
                 iterator.remove()
             }
         }
+    }
 
-        for (target in targetPlayers) {
-            if (tracked.viewers.add(target.uniqueId)) {
-                target.showBossBar(tracked.bar)
-            }
+    private fun clearBarViewers(tracked: TrackedBossBar) {
+        if (tracked.viewers.isEmpty()) return
+        for (viewerId in tracked.viewers) {
+            Bukkit.getPlayer(viewerId)?.hideBossBar(tracked.bar)
         }
+        tracked.viewers.clear()
     }
 }

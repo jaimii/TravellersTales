@@ -25,6 +25,7 @@ import org.bukkit.event.entity.EntityTargetLivingEntityEvent
 import org.bukkit.event.entity.ProjectileHitEvent
 import org.bukkit.event.world.EntitiesLoadEvent
 import project.kompass.travellersTales.TravellersTales
+import project.kompass.travellersTales.util.ExperienceUtil
 
 class DreadnoughtListener(
     private val plugin: TravellersTales,
@@ -82,9 +83,8 @@ class DreadnoughtListener(
         reflectArrowBack(fight.golem, arrow)
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onDreadnoughtCombat(event: EntityDamageByEntityEvent) {
-        // Case 1: Dreadnought Golem is dealing damage
         val attackerFight = manager.getFight(event.damager)
         if (attackerFight != null) {
             val victim = event.entity as? LivingEntity ?: return
@@ -96,7 +96,6 @@ class DreadnoughtListener(
             return
         }
 
-        // Case 2: Dreadnought Golem is being damaged
         val damagedFight = manager.getFight(event.entity) ?: return
         val damager = event.damager
 
@@ -182,7 +181,6 @@ class DreadnoughtListener(
     fun onDreadnoughtDamage(event: EntityDamageEvent) {
         val golem = event.entity as? IronGolem ?: return
         val fight = manager.getFight(golem) ?: return
-        fight.rebindGolem(golem)
 
         if (event.cause == EntityDamageEvent.DamageCause.FALL ||
             event.cause == EntityDamageEvent.DamageCause.PROJECTILE
@@ -196,7 +194,6 @@ class DreadnoughtListener(
             return
         }
 
-        // Intercept lethal damage to play the Beacon Deactivation & Shatter death animation
         if (golem.health - event.finalDamage <= 0.0) {
             event.damage = 0.0
             fight.triggerBeaconDeathAnimation()
@@ -213,8 +210,13 @@ class DreadnoughtListener(
         if (!fight.isDying) {
             event.drops.clear()
             event.drops.addAll(manager.generateDrops())
+            event.droppedExp = 0
+            if (manager.config.expLevelsDropped > 0) {
+                ExperienceUtil.spawnLevelOrbs(golem.location.add(0.0, 1.0, 0.0), manager.config.expLevelsDropped, orbCount = 10)
+            }
         } else {
             event.drops.clear()
+            event.droppedExp = 0
         }
     }
 }

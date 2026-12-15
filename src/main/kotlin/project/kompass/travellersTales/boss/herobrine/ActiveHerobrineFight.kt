@@ -2,6 +2,7 @@ package project.kompass.travellersTales.boss.herobrine
 
 import net.kyori.adventure.bossbar.BossBar
 import net.kyori.adventure.text.format.NamedTextColor
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer
 import org.bukkit.*
 import org.bukkit.attribute.Attribute
 import org.bukkit.block.Block
@@ -23,8 +24,12 @@ import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.ExperienceUtil
 import project.kompass.travellersTales.util.mm
 import java.util.UUID
+import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 class ActiveHerobrineFight(
@@ -34,14 +39,22 @@ class ActiveHerobrineFight(
     var config: HerobrineConfig,
     val summonerId: UUID? = null
 ) {
+    private data class KillerInfo(
+        val displayName: String,
+        val playerUuid: UUID?,
+        val entityType: EntityType?
+    )
+
     val tablistUuid: UUID = UUID.randomUUID()
     lateinit var mannequin: Mannequin
         private set
     lateinit var mannequinId: UUID
         private set
 
-    private val tasks = mutableListOf<BukkitTask>()
+    private val tasks = HashSet<BukkitTask>()
     val activeSteves = mutableListOf<SteveMinionController>()
+    private val lastGolemSwingTick = HashMap<UUID, Int>()
+    private var cachedNearbyGolems: List<IronGolem> = emptyList()
     private var herobrineTeam: Team? = null
     private var steveTeam: Team? = null
 
@@ -73,6 +86,8 @@ class ActiveHerobrineFight(
     private var lastMeleeBlinkMillis: Long = 0L
     private var damageSinceLastSteveWave: Double = 0.0
     private var currentTarget: Player? = null
+    private var lastSentHeadYaw: Float = Float.NaN
+    private var lastSentHeadPitch: Float = Float.NaN
     var isDeadOrRemoved: Boolean = false
         private set
 
@@ -128,8 +143,10 @@ class ActiveHerobrineFight(
         mannequinId = mannequin.uniqueId
         herobrineTeam?.addEntity(mannequin)
 
-        spawnOrigin.getNearbyPlayers(64.0).forEach { player ->
-            player.addPotionEffect(PotionEffect(PotionEffectType.DARKNESS, 200, 0, false, false, true))
+        for (player in world.players) {
+            if (player.location.distanceSquared(spawnOrigin) <= 4096.0) { // 64^2
+                player.addPotionEffect(PotionEffect(PotionEffectType.DARKNESS, 200, 0, false, false, true))
+            }
         }
 
         Bukkit.broadcast("<yellow>Herobrine has joined the game.</yellow>".mm())
@@ -197,13 +214,218 @@ class ActiveHerobrineFight(
             color(NamedTextColor.WHITE)
         }
 
-        // Dedicated team for Steve minions with NAME_TAG_VISIBILITY = NEVER so no names render!
         val steveTeamName = "HBS_$prefix"
         sb.getTeam(steveTeamName)?.unregister()
         steveTeam = sb.registerNewTeam(steveTeamName).apply {
             setAllowFriendlyFire(false)
             setOption(Team.Option.NAME_TAG_VISIBILITY, Team.OptionStatus.NEVER)
             color(NamedTextColor.AQUA)
+        }
+    }
+
+    // ========================================================================
+    // IRON GOLEM INSTANT-KILL & DREADNOUGHT GOLEM 100-DAMAGE HANDLERS
+    // ========================================================================
+
+    fun damageOrKillGolem(golem: IronGolem) {
+        if (!golem.isValid || golem.health <= 0.0) return
+        val isDreadnought = plugin.dreadnoughtManager.isDreadnoughtEntity(golem)
+        val sonicSource = DamageSource.builder(DamageType.SONIC_BOOM)
+            .withCausingEntity(mannequin)
+            .withDirectEntity(mannequin)
+            .build()
+
+        if (!isDreadnought) {
+            golem.noDamageTicks = 0
+            world.playSound(golem.location, Sound.ENTITY_IRON_GOLEM_DEATH, SoundCategory.HOSTILE, 2.0f, 0.7f)
+            world.spawnParticle(Particle.DUST, golem.location.add(0.0, 1.4, 0.0), 30, 0.5, 0.6, 0.5, 0.0, redstoneDust)
+            world.spawnParticle(Particle.ELECTRIC_SPARK, golem.location.add(0.0, 1.4, 0.0), 20, 0.4, 0.5, 0.4, 0.1)
+            golem.damage(10000.0, sonicSource)
+            if (golem.isValid && !golem.isDead) {
+                golem.health = 0.0
+            }
+        } else {
+            if (golem.noDamageTicks > 0) return
+            world.playSound(golem.location, Sound.ENTITY_IRON_GOLEM_HURT, SoundCategory.HOSTILE, 2.5f, 0.6f)
+            world.spawnParticle(Particle.DUST, golem.location.add(0.0, 1.4, 0.0), 25, 0.5, 0.6, 0.5, 0.0, redstoneDust)
+            golem.damage(100.0, sonicSource)
+        }
+    }
+
+    fun retaliateAgainstGolem(golem: IronGolem) {
+        if (isDeadOrRemoved || isDyingAnimation || isFloatingInvulnerable) return
+        if (!ensureLiveMannequin() || !golem.isValid || golem.health <= 0.0) return
+        if (attackCooldownTicks > 0 && currentPhase > 0) return
+
+        attackCooldownTicks = 15
+        faceLocation(golem.eyeLocation)
+        mannequin.equipment.setItemInMainHand(ItemStack(getPhaseSwordMaterial()))
+        mannequin.swingMainHand()
+        damageOrKillGolem(golem)
+    }
+
+    // ========================================================================
+    // MOB FEAR & IRON GOLEM AGGRO LOOP
+    // ========================================================================
+
+    private fun tickMobFearAndIronGolemAggro() {
+        if (!ensureLiveMannequin()) return
+
+        val herobrineLoc = mannequin.location
+        val threatCenters = mutableListOf<Pair<Location, Double>>()
+        threatCenters.add(herobrineLoc to (24.0 * 24.0))
+
+        val liveSteves = mutableListOf<Mannequin>()
+        for (steve in activeSteves) {
+            if (steve.ensureLiveMannequin() && steve.mannequin.health > 0.0) {
+                liveSteves.add(steve.mannequin)
+                threatCenters.add(steve.mannequin.location to (14.0 * 14.0))
+            }
+        }
+
+        val scannedMobs = LinkedHashMap<UUID, Mob>()
+        for (ent in herobrineLoc.getNearbyEntities(48.0, 32.0, 48.0)) {
+            if (ent is Mob && ent.isValid && ent.health > 0.0) {
+                scannedMobs[ent.uniqueId] = ent
+            }
+        }
+        for (steveMannequin in liveSteves) {
+            if (steveMannequin.location.distanceSquared(herobrineLoc) > 576.0) {
+                for (ent in steveMannequin.location.getNearbyEntities(24.0, 16.0, 24.0)) {
+                    if (ent is Mob && ent.isValid && ent.health > 0.0) {
+                        scannedMobs[ent.uniqueId] = ent
+                    }
+                }
+            }
+        }
+
+        val currentTick = Bukkit.getCurrentTick()
+        val candidateTargets = mutableListOf<LivingEntity>().apply {
+            addAll(liveSteves)
+            if (!isDyingAnimation) {
+                add(mannequin)
+            }
+        }
+
+        val golemsFound = mutableListOf<IronGolem>()
+        val activeGolemIds = HashSet<UUID>()
+
+        for (mob in scannedMobs.values) {
+            if (isDyingAnimation || isDeadOrRemoved) return
+
+            // 1. Iron Golems are NOT scared and actively attack Steve minions & Herobrine
+            if (mob is IronGolem) {
+                golemsFound.add(mob)
+                activeGolemIds.add(mob.uniqueId)
+
+                if (plugin.dreadnoughtManager.isDreadnoughtEntity(mob)) continue
+                if (candidateTargets.isEmpty()) continue
+
+                val gLoc = mob.location
+                val targetPool = if (isFloatingInvulnerable && liveSteves.isNotEmpty()) {
+                    liveSteves
+                } else {
+                    candidateTargets
+                }
+
+                val nearestTarget = targetPool
+                    .filter { it.isValid && it.health > 0.0 && it.world == world }
+                    .minByOrNull { it.location.distanceSquared(gLoc) }
+                    ?: continue
+
+                val distSq = gLoc.distanceSquared(nearestTarget.location)
+                if (distSq > 2304.0) continue // 48 blocks
+
+                mob.target = nearestTarget
+                val dir = nearestTarget.location.toVector().subtract(gLoc.toVector()).setY(0.0)
+                if (dir.lengthSquared() > 1e-4) {
+                    val rot = gLoc.clone().setDirection(dir)
+                    mob.setRotation(rot.yaw, mob.pitch)
+                }
+
+                if (distSq > 9.0) {
+                    mob.pathfinder.moveTo(nearestTarget, 1.25)
+                }
+
+                if (distSq <= 10.24 && abs(nearestTarget.location.y - gLoc.y) <= 2.8) {
+                    val lastTick = lastGolemSwingTick[mob.uniqueId] ?: 0
+                    if (currentTick - lastTick >= 20) {
+                        lastGolemSwingTick[mob.uniqueId] = currentTick
+                        mob.swingMainHand()
+                        mob.attack(nearestTarget)
+                        if (isDyingAnimation || isDeadOrRemoved) return
+                    }
+                }
+                continue
+            }
+
+            // 2. Exclude other bosses & Herobrine's own minions from fear
+            val pdc = mob.persistentDataContainer
+            if (mob is Boss || mob is Warden ||
+                pdc.has(MobKeys.MOB_ID, PersistentDataType.STRING) ||
+                pdc.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)
+            ) {
+                continue
+            }
+
+            // 3. Find nearest Herobrine / Steve threat within fear radius
+            val mLoc = mob.location
+            var closestThreatLoc: Location? = null
+            var closestDistSq = Double.MAX_VALUE
+            for ((tLoc, radiusSq) in threatCenters) {
+                val dSq = mLoc.distanceSquared(tLoc)
+                if (dSq <= radiusSq && dSq < closestDistSq) {
+                    closestDistSq = dSq
+                    closestThreatLoc = tLoc
+                }
+            }
+
+            if (closestThreatLoc != null) {
+                if (mob.target != null) {
+                    mob.target = null
+                }
+                if (mob is Creeper && mob.fuseTicks > 0) {
+                    mob.fuseTicks = 0
+                }
+
+                val awayVec = mLoc.toVector().subtract(closestThreatLoc.toVector()).setY(0.0)
+                if (awayVec.lengthSquared() < 1e-4) {
+                    val angle = Random.nextDouble(0.0, 2.0 * PI)
+                    awayVec.setX(cos(angle)).setZ(sin(angle))
+                } else {
+                    awayVec.normalize()
+                }
+
+                val rotLoc = mLoc.clone().setDirection(awayVec)
+                mob.setRotation(rotLoc.yaw, 0f)
+
+                val fleeDest = mLoc.clone().add(awayVec.clone().multiply(10.0))
+                fleeDest.y = findArenaGroundY(fleeDest, mLoc.y)
+
+                val moved = mob.pathfinder.moveTo(fleeDest, 1.45)
+                val needsVelocityPush = !moved ||
+                        mob is Slime ||
+                        mob is Ghast ||
+                        mob is Phantom ||
+                        mob is Bat ||
+                        mob is Blaze ||
+                        mob is Bee
+
+                if (needsVelocityPush) {
+                    val curY = mob.velocity.y
+                    val pushY = if (mob is Bat || mob is Phantom || mob is Ghast || mob is Bee) {
+                        (curY + 0.05).coerceIn(-0.1, 0.25)
+                    } else {
+                        curY
+                    }
+                    mob.velocity = Vector(awayVec.x * 0.28, pushY, awayVec.z * 0.28)
+                }
+            }
+        }
+
+        cachedNearbyGolems = golemsFound
+        if (lastGolemSwingTick.size > 32) {
+            lastGolemSwingTick.keys.retainAll(activeGolemIds)
         }
     }
 
@@ -233,7 +455,7 @@ class ActiveHerobrineFight(
             step++
             if (isDeadOrRemoved || !ensureLiveMannequin() || step > durationTicks) {
                 isLevitatingUp = false
-                riseTask?.cancel()
+                cancelTask(riseTask)
                 if (!isDeadOrRemoved && mannequin.isValid) {
                     onComplete()
                 }
@@ -271,9 +493,12 @@ class ActiveHerobrineFight(
         val pLoc = attacker.location
         var dest: Location? = null
         repeat(10) {
-            val angle = Random.nextDouble(0.0, 2.0 * Math.PI)
+            val angle = Random.nextDouble(0.0, 2.0 * PI)
             val dist = Random.nextDouble(3.2, 5.5)
             val candidate = Location(world, pLoc.x + cos(angle) * dist, pLoc.y, pLoc.z + sin(angle) * dist)
+            val bx = candidate.blockX
+            val bz = candidate.blockZ
+            if (!world.isChunkLoaded(bx shr 4, bz shr 4)) return@repeat
             val groundY = findArenaGroundY(candidate, pLoc.y)
             candidate.y = groundY
             if (candidate.block.isPassable && candidate.clone().add(0.0, 1.0, 0.0).block.isPassable) {
@@ -347,8 +572,11 @@ class ActiveHerobrineFight(
         activeSteves.forEach { if (it.mannequin.isValid) it.mannequin.remove() }
         activeSteves.clear()
 
-        mannequin.location.getNearbyPlayers(96.0).forEach { player ->
-            player.addPotionEffect(PotionEffect(PotionEffectType.DARKNESS, 95, 0, false, false, true))
+        val mLoc = mannequin.location
+        for (player in world.players) {
+            if (player.location.distanceSquared(mLoc) <= 9216.0) { // 96^2
+                player.addPotionEffect(PotionEffect(PotionEffectType.DARKNESS, 95, 0, false, false, true))
+            }
         }
 
         levitateToFloatHeight(heightAboveFloor = 5.5, durationTicks = 25) {
@@ -372,8 +600,10 @@ class ActiveHerobrineFight(
                 val loc = mannequin.location
                 val arenaFloorLoc = Location(world, loc.x, findArenaGroundY(loc, spawnOrigin.y), loc.z)
 
-                loc.getNearbyPlayers(128.0).forEach { player ->
-                    player.removePotionEffect(PotionEffectType.DARKNESS)
+                for (player in world.players) {
+                    if (player.location.distanceSquared(loc) <= 16384.0) { // 128^2
+                        player.removePotionEffect(PotionEffectType.DARKNESS)
+                    }
                 }
 
                 val explosionPower = if (isPhase3Rainbow) 6.0f else 4.0f
@@ -492,10 +722,16 @@ class ActiveHerobrineFight(
     // ========================================================================
 
     private fun scheduleCoreLoops() {
+        // 5-Tick Loop: Mob Fear, Iron Golem Aggro & Cached Golem List
+        runTimer(5L, 5L) {
+            if (isDeadOrRemoved || isDyingAnimation) return@runTimer
+            tickMobFearAndIronGolemAggro()
+        }
+
         // 2-Tick Loop: Body Aura + 32x32 Arena Aura
         runTimer(2L, 2L) {
             if (isDeadOrRemoved || isDyingAnimation) return@runTimer
-            if (!ensureLiveMannequin() || mannequin.isDead) return@runTimer
+            if (!ensureLiveMannequin() || mannequin.health <= 0.0) return@runTimer
             val pLoc = mannequin.location.add(0.0, 1.1, 0.0)
 
             tickPhaseArenaAura(mannequin.location)
@@ -527,7 +763,7 @@ class ActiveHerobrineFight(
         // 1-Tick AI Loop
         runTimer(1L, 1L) {
             if (isDeadOrRemoved || isDyingAnimation) return@runTimer
-            if (!ensureLiveMannequin() || mannequin.isDead) return@runTimer
+            if (!ensureLiveMannequin() || mannequin.health <= 0.0) return@runTimer
             if (attackCooldownTicks > 0) attackCooldownTicks--
 
             if (mannequin.location.distanceSquared(spawnOrigin) > config.maxCombatDistance * config.maxCombatDistance) {
@@ -541,21 +777,37 @@ class ActiveHerobrineFight(
                 return@runTimer
             }
 
-            activeSteves.removeIf { it.mannequin.isDead }
+            activeSteves.removeIf { it.mannequin.health <= 0.0 }
 
             val target = resolveCombatTarget()
-            if (target != null && activeSteves.isNotEmpty()) {
+            if (activeSteves.isNotEmpty()) {
                 for (steve in activeSteves) {
-                    steve.tick(target)
+                    val sLoc = steve.mannequin.location
+                    var nearbyGolem: IronGolem? = null
+                    var bestGolemSq = 25.0 // 5^2
+                    for (g in cachedNearbyGolems) {
+                        if (!g.isValid || g.health <= 0.0) continue
+                        val gSq = g.location.distanceSquared(sLoc)
+                        if (gSq <= bestGolemSq) {
+                            bestGolemSq = gSq
+                            nearbyGolem = g
+                        }
+                    }
+                    val steveTarget: LivingEntity? = when {
+                        nearbyGolem != null && (target == null || bestGolemSq < target.location.distanceSquared(sLoc)) -> nearbyGolem
+                        else -> target
+                    }
+                    if (steveTarget != null) {
+                        steve.tick(steveTarget)
+                    }
                 }
             }
 
             if (waitingForStevesToDie && !isLevitatingUp) {
                 floatingSteveWaitTicks++
 
-                // In Phase 3, while floating with minions, periodically unleash his Wither Skull Attack!
                 if (currentPhase >= 3 && floatingSteveWaitTicks % 160 == 60 && activeSteves.isNotEmpty()) {
-                    triggerWitherSkullVolley()
+                    triggerTridentDomeVolley()
                 }
 
                 if (activeSteves.isEmpty() || floatingSteveWaitTicks >= 1200) {
@@ -591,9 +843,47 @@ class ActiveHerobrineFight(
                 return@runTimer
             }
 
-            if (isSlamming || target == null) return@runTimer
+            if (isSlamming) return@runTimer
 
-            tickGroundCombat(target)
+            val mLoc = mannequin.location
+            var meleeGolem: IronGolem? = null
+            var bestMeleeSq = 20.25 // 4.5^2
+            var distantGolem: IronGolem? = null
+            var bestDistantSq = config.followRange * config.followRange
+
+            for (g in cachedNearbyGolems) {
+                if (!g.isValid || g.health <= 0.0) continue
+                val dSq = g.location.distanceSquared(mLoc)
+                if (dSq <= bestMeleeSq) {
+                    bestMeleeSq = dSq
+                    meleeGolem = g
+                } else if (dSq <= bestDistantSq) {
+                    bestDistantSq = dSq
+                    distantGolem = g
+                }
+            }
+
+            if (meleeGolem != null && attackCooldownTicks <= 0) {
+                attackCooldownTicks = 15
+                faceLocation(meleeGolem.eyeLocation)
+                mannequin.equipment.setItemInMainHand(ItemStack(getPhaseSwordMaterial()))
+                mannequin.swingMainHand()
+                damageOrKillGolem(meleeGolem)
+                return@runTimer
+            }
+
+            if (target != null) {
+                tickGroundCombat(target)
+            } else if (distantGolem != null) {
+                faceLocation(distantGolem.eyeLocation)
+                val flatDiff = distantGolem.location.toVector().subtract(mLoc.toVector()).setY(0.0)
+                if (flatDiff.lengthSquared() > 5.0) {
+                    val moveDir = flatDiff.normalize()
+                    val ahead = mLoc.clone().add(moveDir).block
+                    val jumpY = if (mannequin.isOnGround && ahead.type.isSolid && ahead.getRelative(0, 1, 0).isPassable) 0.42 else mannequin.velocity.y
+                    mannequin.velocity = Vector(moveDir.x * config.movementSpeed, jumpY, moveDir.z * config.movementSpeed)
+                }
+            }
         }
     }
 
@@ -647,7 +937,7 @@ class ActiveHerobrineFight(
                 mannequin.velocity = Vector(moveDir.x * config.movementSpeed, jumpY, moveDir.z * config.movementSpeed)
             }
 
-            if (distSq <= 9.0 && kotlin.math.abs(tLoc.y - mLoc.y) <= 2.5 && attackCooldownTicks <= 0) {
+            if (distSq <= 9.0 && abs(tLoc.y - mLoc.y) <= 2.5 && attackCooldownTicks <= 0) {
                 attackCooldownTicks = 15
                 executePvpMeleeStrike(target)
             }
@@ -751,8 +1041,8 @@ class ActiveHerobrineFight(
         var homingTask: BukkitTask? = null
         homingTask = runTimer(1L, 1L) {
             ticks++
-            if (!arrow.isValid || arrow.isDead || arrow.isInBlock || !target.isValid || target.isDead || ticks > 70) {
-                homingTask?.cancel()
+            if (isDeadOrRemoved || !arrow.isValid || arrow.isDead || arrow.isInBlock || !target.isValid || target.isDead || ticks > 70) {
+                cancelTask(homingTask)
                 return@runTimer
             }
 
@@ -801,7 +1091,7 @@ class ActiveHerobrineFight(
         world.playSound(referenceLoc, Sound.BLOCK_END_PORTAL_FRAME_FILL, SoundCategory.HOSTILE, 2.5f, 0.5f)
 
         for (i in 0 until total) {
-            val angle = 2.0 * Math.PI * i / total
+            val angle = 2.0 * PI * i / total
             val ringRadius = 4.0 + (i % 3) * 2.2
             val candidate = referenceLoc.clone().add(cos(angle) * ringRadius, 0.0, sin(angle) * ringRadius)
             candidate.y = findArenaGroundY(candidate, referenceLoc.y)
@@ -817,7 +1107,7 @@ class ActiveHerobrineFight(
     }
 
     // ========================================================================
-    // PHASE 2 PRE-SLAM: LIGHTNING -> LASER -> 1 TRIDENT/PLAYER -> WITHER (1x) -> 3s DELAY -> SLAM
+    // PHASE 2 PRE-SLAM: LIGHTNING -> LASER -> 1 TRIDENT/PLAYER -> TRIDENT DOME (1x) -> 3s DELAY -> SLAM
     // ========================================================================
 
     private fun performPhase2PreSlamSequence(target: Player) {
@@ -825,28 +1115,23 @@ class ActiveHerobrineFight(
         isSlamming = true
         currentTarget = target
 
-        // 1. Ticks 0..170: Condensed 5-Wave Lightning Circles + Star
         scheduleWaveThenStarCycle(startDelay = 0L, applyWither = false)
 
-        // 2. Ticks 175..215: Guardian Laser Lock-On
         runLater(175L) {
             if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
             spawnGuardianLaserLockOn(durationTicks = 40, fallbackTarget = target)
         }
 
-        // 3. Tick 218: Throw 1 Channeling Trident at each nearby player
         runLater(218L) {
             if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
             throwTridentVolleyAtAllPlayers(fallbackTarget = target)
         }
 
-        // 4. Tick 250: Enraged Wither 360° Homing Skull Attack (1x, lightning on player hit)
         runLater(250L) {
             if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
-            triggerWitherSkullVolley()
+            triggerTridentDomeVolley()
         }
 
-        // 5. Tick 345: 3-Second Telegraph Delay -> 3x3 Phase 2 Lightning Slam
         runLater(345L) {
             if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
             scheduleThreeSecondDelayedSlam(fallbackTarget = target, isPhase3 = false)
@@ -854,7 +1139,7 @@ class ActiveHerobrineFight(
     }
 
     // ========================================================================
-    // PHASE 3 PRE-SLAM: LIGHTNING -> LASER -> 3 SETS OF TRIDENTS -> WITHER (2x) -> DRAGON LASER -> 3s DELAY -> SLAM
+    // PHASE 3 PRE-SLAM: LIGHTNING -> LASER -> 3 SETS OF TRIDENTS -> TRIDENT DOME (2x) -> DRAGON LASER -> 3s DELAY -> SLAM
     // ========================================================================
 
     private fun performPhase3PreSlamSequence(target: Player) {
@@ -862,16 +1147,13 @@ class ActiveHerobrineFight(
         isSlamming = true
         currentTarget = target
 
-        // 1. Ticks 0..170: Condensed 5-Wave Lightning Circles + Star
         scheduleWaveThenStarCycle(startDelay = 0L, applyWither = true)
 
-        // 2. Ticks 175..215: Guardian Laser Lock-On
         runLater(175L) {
             if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
             spawnGuardianLaserLockOn(durationTicks = 40, fallbackTarget = target)
         }
 
-        // 3. Ticks 218, 244, 270: Three Sets (3 Volleys) of Channeling Trident Attacks on all nearby players
         listOf(218L, 244L, 270L).forEach { delay ->
             runLater(delay) {
                 if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
@@ -879,23 +1161,20 @@ class ActiveHerobrineFight(
             }
         }
 
-        // 4. Ticks 300 & 395: Enraged Wither 360° Homing Skull Attack TWICE (2x, lightning on player hit)
         runLater(300L) {
             if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
-            triggerWitherSkullVolley()
+            triggerTridentDomeVolley()
         }
         runLater(395L) {
             if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
-            triggerWitherSkullVolley()
+            triggerTridentDomeVolley()
         }
 
-        // 5. Tick 490..605: Outward-Spiraling Ender Dragon Laser Beam (Sonic Boom Charge/Fire + 2 hearts/tick)
         runLater(490L) {
             if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
             triggerPhase3DragonLaserSweep()
         }
 
-        // 6. Tick 610: 3-Second Telegraph Delay -> 3x3 Phase 3 Final Slam
         runLater(610L) {
             if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
             scheduleThreeSecondDelayedSlam(fallbackTarget = target, isPhase3 = true)
@@ -910,9 +1189,8 @@ class ActiveHerobrineFight(
         val eye = mannequin.location.add(0.0, 1.62, 0.0)
         val laserGuardians = mutableListOf<Guardian>()
 
-        val targets = mannequin.location.getNearbyPlayers(config.followRange)
-            .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-            .ifEmpty { listOfNotNull(fallbackTarget.takeIf { !it.isDead }) }
+        val targets = collectSurvivalPlayersWithin(eye, config.followRange)
+            .ifEmpty { listOfNotNull(fallbackTarget.takeIf { !it.isDead && it.world == world }) }
 
         for (p in targets) {
             val g = world.spawn(eye, Guardian::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM) { guardian ->
@@ -933,7 +1211,7 @@ class ActiveHerobrineFight(
         laserTask = runTimer(1L, 2L) {
             laserTick += 2
             if (isDeadOrRemoved || !ensureLiveMannequin() || laserTick >= durationTicks) {
-                laserTask?.cancel()
+                cancelTask(laserTask)
                 laserGuardians.forEach { it.remove() }
                 return@runTimer
             }
@@ -950,9 +1228,6 @@ class ActiveHerobrineFight(
         }
     }
 
-    /**
-     * Throws 1 Channeling Trident at each nearby survival/adventure player in the arena.
-     */
     private fun throwTridentVolleyAtAllPlayers(fallbackTarget: Player) {
         val tridentStack = ItemStack(Material.TRIDENT).apply {
             editMeta { it.addEnchant(Enchantment.CHANNELING, 1, true) }
@@ -964,9 +1239,8 @@ class ActiveHerobrineFight(
         world.playSound(eye, Sound.ITEM_TRIDENT_THUNDER, SoundCategory.HOSTILE, 3.0f, 1.2f)
         world.playSound(eye, Sound.ITEM_TRIDENT_THROW, SoundCategory.HOSTILE, 2.5f, 0.9f)
 
-        val targets = mannequin.location.getNearbyPlayers(config.followRange)
-            .filter { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
-            .ifEmpty { listOfNotNull(fallbackTarget.takeIf { !it.isDead }) }
+        val targets = collectSurvivalPlayersWithin(eye, config.followRange)
+            .ifEmpty { listOfNotNull(fallbackTarget.takeIf { !it.isDead && it.world == world }) }
 
         for (target in targets) {
             faceLocation(target.eyeLocation)
@@ -990,7 +1264,7 @@ class ActiveHerobrineFight(
                         world.strikeLightningEffect(trident.location)
                         trident.remove()
                     }
-                    watchTask?.cancel()
+                    cancelTask(watchTask)
                     return@runTimer
                 }
                 world.spawnParticle(Particle.DUST_COLOR_TRANSITION, trident.location, 3, 0.1, 0.1, 0.1, 0.0, deepRedTransition)
@@ -1005,45 +1279,89 @@ class ActiveHerobrineFight(
     }
 
     // ========================================================================
-    // ENRAGED WITHER 360° HOMING SKULL RING (STRIKES LIGHTNING ON PLAYER HIT)
+    // 3D TRIDENT DOME VOLLEY (REPLACES WITHER SKULL RING, LIGHTNING ON HIT)
     // ========================================================================
 
-    private fun triggerWitherSkullVolley() {
+    private fun triggerTridentDomeVolley() {
         if (isDeadOrRemoved || !ensureLiveMannequin()) return
         val center = mannequin.location.clone().add(0.0, 1.2, 0.0)
-        val skulls = mutableListOf<WitherSkull>()
+        val totalTridents = 26
+        val goldenAngle = PI * (3.0 - sqrt(5.0))
 
-        world.playSound(center, Sound.ENTITY_WITHER_SPAWN, SoundCategory.HOSTILE, 2.5f, 1.2f)
+        val tridentItem = ItemStack(Material.TRIDENT).apply {
+            editMeta { it.addEnchant(Enchantment.CHANNELING, 1, true) }
+        }
+
+        data class DomeTridentEntry(val trident: Trident, val domeDir: Vector)
+        val domeEntries = mutableListOf<DomeTridentEntry>()
+
+        world.playSound(center, Sound.ITEM_TRIDENT_RIPTIDE_3, SoundCategory.HOSTILE, 2.5f, 0.9f)
         world.playSound(center, Sound.ENTITY_WARDEN_SONIC_BOOM, SoundCategory.HOSTILE, 2.0f, 1.8f)
 
-        for (i in 0 until 24) {
-            val angle = Math.toRadians(i * 15.0)
-            val motion = Vector(sin(angle) * 0.75, 0.35, cos(angle) * 0.75)
-            val skull = world.spawn(center, WitherSkull::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM) { s ->
-                s.shooter = mannequin
-                s.velocity = motion
-                s.persistentDataContainer.set(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE, 1)
-                herobrineTeam?.addEntity(s)
+        for (i in 0 until totalTridents) {
+            val y = 0.10 + (i.toDouble() / (totalTridents - 1)) * 0.88
+            val horizR = sqrt((1.0 - y * y).coerceAtLeast(0.0))
+            val theta = goldenAngle * i
+            val domeDir = Vector(cos(theta) * horizR, y, sin(theta) * horizR).normalize()
+            val spawnLoc = center.clone().add(domeDir.clone().multiply(0.9))
+            spawnLoc.setDirection(domeDir)
+
+            val trident = world.spawn(spawnLoc, Trident::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM) { t ->
+                t.shooter = mannequin
+                t.itemStack = tridentItem
+                t.setGravity(false)
+                t.isGlowing = true
+                t.damage = 0.0
+                t.velocity = Vector(0.0, 0.0, 0.0)
+                t.pickupStatus = AbstractArrow.PickupStatus.DISALLOWED
+                t.persistentDataContainer.set(MobKeys.HEROBRINE_TRIDENT, PersistentDataType.BYTE, 2)
+                t.addScoreboardTag("hb_dome_charging")
+                herobrineTeam?.addEntity(t)
             }
-            skulls.add(skull)
+            domeEntries.add(DomeTridentEntry(trident, domeDir))
+        }
+
+        var expandTick = 0
+        var expandTask: BukkitTask? = null
+        expandTask = runTimer(1L, 1L) {
+            expandTick++
+            if (isDeadOrRemoved || !ensureLiveMannequin() || expandTick > 20) {
+                cancelTask(expandTask)
+                return@runTimer
+            }
+
+            val currentCenter = mannequin.location.clone().add(0.0, 1.2, 0.0)
+            val radius = 0.9 + (expandTick / 20.0) * 3.3
+            for ((t, dir) in domeEntries) {
+                if (!t.isValid || t.isDead) continue
+                val nextLoc = currentCenter.clone().add(dir.clone().multiply(radius))
+                if (world.isChunkLoaded(nextLoc.blockX shr 4, nextLoc.blockZ shr 4) && nextLoc.block.isPassable) {
+                    nextLoc.setDirection(dir)
+                    t.teleport(nextLoc)
+                    t.velocity = Vector(0.0, 0.0, 0.0)
+                }
+                if (expandTick % 2 == 0) {
+                    world.spawnParticle(Particle.DUST, t.location, 1, 0.05, 0.05, 0.05, 0.0, redstoneDust)
+                }
+            }
         }
 
         runLater(20L) {
             if (isDeadOrRemoved) {
-                skulls.forEach { if (it.isValid) it.remove() }
+                domeEntries.forEach { if (it.trident.isValid) it.trident.remove() }
                 return@runLater
             }
 
             val target = pickRandomOrSolePlayer() ?: resolveCombatTarget()
-            skulls.filter { it.isValid }.forEach { s ->
-                s.velocity = Vector(0.0, 0.0, 0.0)
-                s.setGravity(false)
-                s.isGlowing = true
+            domeEntries.filter { it.trident.isValid }.forEach { (t, _) ->
+                t.velocity = Vector(0.0, 0.0, 0.0)
+                t.setGravity(false)
+                t.isGlowing = true
                 if (target != null) {
-                    val dir = target.eyeLocation.toVector().subtract(s.location.toVector())
+                    val dir = target.eyeLocation.toVector().subtract(t.location.toVector())
                     if (dir.lengthSquared() > 1e-4) {
-                        val rot = s.location.setDirection(dir)
-                        s.setRotation(rot.yaw, rot.pitch)
+                        val rot = t.location.setDirection(dir)
+                        t.setRotation(rot.yaw, rot.pitch)
                     }
                 }
             }
@@ -1052,20 +1370,36 @@ class ActiveHerobrineFight(
                 runLater(delay) {
                     val p = pickRandomOrSolePlayer() ?: resolveCombatTarget() ?: return@runLater
                     p.playSound(p.location, Sound.ENTITY_EXPERIENCE_ORB_PICKUP, SoundCategory.HOSTILE, 1.0f, pitch)
-                    skulls.filter { it.isValid }.forEach { s ->
-                        val dir = p.eyeLocation.toVector().subtract(s.location.toVector())
+                    domeEntries.filter { it.trident.isValid }.forEach { (t, _) ->
+                        val dir = p.eyeLocation.toVector().subtract(t.location.toVector())
                         if (dir.lengthSquared() > 1e-4) {
-                            val rot = s.location.setDirection(dir)
-                            s.setRotation(rot.yaw, rot.pitch)
+                            val rot = t.location.setDirection(dir)
+                            t.setRotation(rot.yaw, rot.pitch)
                         }
+                        world.spawnParticle(Particle.ELECTRIC_SPARK, t.location, 2, 0.05, 0.05, 0.05, 0.01)
                     }
                 }
             }
 
             runLater(32L) {
-                val p = pickRandomOrSolePlayer() ?: resolveCombatTarget()
-                if (p != null) {
-                    world.playSound(mannequin.location, Sound.ENTITY_WITHER_SHOOT, SoundCategory.HOSTILE, 3.0f, 0.8f)
+                val validTridents = domeEntries.map { it.trident }.filterTo(mutableListOf()) { it.isValid && !it.isDead }
+                if (isDeadOrRemoved || validTridents.isEmpty()) {
+                    validTridents.forEach { it.remove() }
+                    return@runLater
+                }
+
+                val initialTarget = pickRandomOrSolePlayer() ?: resolveCombatTarget()
+                world.playSound(mannequin.location, Sound.ITEM_TRIDENT_THROW, SoundCategory.HOSTILE, 3.0f, 0.8f)
+                world.playSound(mannequin.location, Sound.ITEM_TRIDENT_THUNDER, SoundCategory.HOSTILE, 2.0f, 1.3f)
+
+                for (t in validTridents) {
+                    t.removeScoreboardTag("hb_dome_charging")
+                    if (initialTarget != null) {
+                        val launchDir = initialTarget.eyeLocation.toVector().subtract(t.location.toVector())
+                        if (launchDir.lengthSquared() > 1e-4) {
+                            t.velocity = launchDir.normalize().multiply(1.35)
+                        }
+                    }
                 }
 
                 var homeStep = 0
@@ -1073,53 +1407,80 @@ class ActiveHerobrineFight(
                 homeTask = runTimer(1L, 1L) {
                     homeStep++
                     val liveTarget = resolveCombatTarget()
-                    val validSkulls = skulls.filter { it.isValid && !it.isDead }
+                    validTridents.removeIf { !it.isValid || it.isDead }
 
-                    if (isDeadOrRemoved || validSkulls.isEmpty() || homeStep > 40) {
-                        validSkulls.forEach { s ->
-                            world.spawnParticle(Particle.EXPLOSION, s.location, 2, 0.2, 0.2, 0.2, 0.0)
-                            s.remove()
+                    if (isDeadOrRemoved || validTridents.isEmpty() || homeStep > 45) {
+                        validTridents.forEach { t ->
+                            world.spawnParticle(Particle.ELECTRIC_SPARK, t.location, 6, 0.2, 0.2, 0.2, 0.05)
+                            t.remove()
                         }
-                        homeTask?.cancel()
+                        validTridents.clear()
+                        cancelTask(homeTask)
                         return@runTimer
                     }
 
-                    for (s in validSkulls) {
+                    val golems = cachedNearbyGolems
+                    val iter = validTridents.iterator()
+                    while (iter.hasNext()) {
+                        val t = iter.next()
                         if (liveTarget != null) {
-                            val desired = liveTarget.eyeLocation.toVector().subtract(s.location.toVector())
+                            val desired = liveTarget.eyeLocation.toVector().subtract(t.location.toVector())
                             if (desired.lengthSquared() > 1e-4) {
                                 desired.normalize()
-                                val cur = s.velocity
+                                val cur = t.velocity
                                 val steered = if (cur.lengthSquared() > 1e-4) {
-                                    cur.normalize().multiply(0.70).add(desired.multiply(0.30)).normalize()
+                                    cur.normalize().multiply(0.72).add(desired.multiply(0.28)).normalize()
                                 } else {
                                     desired
                                 }
-                                s.velocity = steered.multiply(1.15)
+                                t.velocity = steered.multiply(1.35)
                             }
                         }
-                        world.spawnParticle(Particle.DUST, s.location, 1, 0.05, 0.05, 0.05, 0.0, redstoneDust)
 
-                        val hitPlayer = s.location.getNearbyPlayers(1.6)
-                            .firstOrNull { !it.isDead && (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) }
+                        val tLoc = t.location
+                        world.spawnParticle(Particle.DUST, tLoc, 1, 0.05, 0.05, 0.05, 0.0, redstoneDust)
+
+                        var hitGolem: IronGolem? = null
+                        for (g in golems) {
+                            if (g.isValid && g.health > 0.0 && g.location.distanceSquared(tLoc) <= 3.24) {
+                                hitGolem = g
+                                break
+                            }
+                        }
+                        if (hitGolem != null) {
+                            damageOrKillGolem(hitGolem)
+                            t.remove()
+                            iter.remove()
+                            continue
+                        }
+
+                        var hitPlayer: Player? = null
+                        for (p in world.players) {
+                            if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
+                                if (p.location.distanceSquared(tLoc) <= 2.25) { // 1.5^2
+                                    hitPlayer = p
+                                    break
+                                }
+                            }
+                        }
                         if (hitPlayer != null) {
-                            if (hitPlayer.isBlocking && isFrontalHit(hitPlayer, s)) {
+                            if (hitPlayer.isBlocking && isFrontalHit(hitPlayer, t)) {
                                 hitPlayer.world.playSound(hitPlayer.location, Sound.ITEM_SHIELD_BLOCK, SoundCategory.PLAYERS, 1.5f, 1.0f)
-                                hitPlayer.world.spawnParticle(Particle.CRIT, s.location, 12, 0.25, 0.25, 0.25, 0.1)
-                                val push = hitPlayer.location.toVector().subtract(s.location.toVector()).setY(0.0)
+                                hitPlayer.world.spawnParticle(Particle.CRIT, tLoc, 12, 0.25, 0.25, 0.25, 0.1)
+                                val push = hitPlayer.location.toVector().subtract(tLoc.toVector()).setY(0.0)
                                 if (push.lengthSquared() > 1e-4) push.normalize()
                                 hitPlayer.velocity = hitPlayer.velocity.add(push.multiply(0.35).setY(0.15))
-                                s.remove()
                             } else {
                                 world.strikeLightningEffect(hitPlayer.location)
-                                world.playSound(hitPlayer.location, Sound.ENTITY_LIGHTNING_BOLT_THUNDER, SoundCategory.HOSTILE, 2.0f, 1.1f)
-                                val skullSource = DamageSource.builder(DamageType.WITHER_SKULL)
+                                world.playSound(hitPlayer.location, Sound.ITEM_TRIDENT_THUNDER, SoundCategory.HOSTILE, 2.0f, 1.1f)
+                                val tridentSource = DamageSource.builder(DamageType.TRIDENT)
                                     .withCausingEntity(mannequin)
-                                    .withDirectEntity(s)
+                                    .withDirectEntity(t)
                                     .build()
-                                hitPlayer.damage(6.0, skullSource)
-                                s.remove()
+                                hitPlayer.damage(6.0, tridentSource)
                             }
+                            t.remove()
+                            iter.remove()
                         }
                     }
                 }
@@ -1128,8 +1489,7 @@ class ActiveHerobrineFight(
     }
 
     // ========================================================================
-    // PHASE 3 FLOATING SKILL: OUTWARD-SPIRALING ENDER DRAGON LASER BEAM
-    // (Warden Sonic Boom Charge/Fire + Punchy Ground Debris + 2 Hearts/Tick)
+    // PHASE 3 FLOATING SKILL: OUTWARD-SPIRALING ENDER DRAGON LASER BEAM (O(N) RAY MATH)
     // ========================================================================
 
     private fun triggerPhase3DragonLaserSweep() {
@@ -1147,7 +1507,7 @@ class ActiveHerobrineFight(
         laserTask = runTimer(1L, 1L) {
             tick++
             if (isDeadOrRemoved || !ensureLiveMannequin() || tick > totalTicks) {
-                laserTask?.cancel()
+                cancelTask(laserTask)
                 return@runTimer
             }
 
@@ -1179,35 +1539,49 @@ class ActiveHerobrineFight(
             val targetY = findArenaGroundY(groundCandidate, spawnOrigin.y)
             val groundImpactLoc = Location(world, targetX, targetY, targetZ)
 
-            val beamVec = groundImpactLoc.toVector().subtract(eye.toVector())
-            if (beamVec.lengthSquared() > 1e-4) {
-                val rotLoc = mannequin.location.clone().setDirection(beamVec)
-                mannequin.setRotation(rotLoc.yaw, rotLoc.pitch.coerceIn(-65f, 65f))
-                HerobrinePacketController.broadcastHeadRotation(mannequin.entityId, world.players, rotLoc.yaw, rotLoc.pitch)
-            }
-
+            val a = eye.toVector()
+            val b = groundImpactLoc.toVector()
+            val beamVec = b.clone().subtract(a)
             val totalDist = beamVec.length()
-            val dir = beamVec.clone().normalize()
+            if (totalDist < 1e-4) return@runTimer
+
+            val rotLoc = mannequin.location.clone().setDirection(beamVec)
+            mannequin.setRotation(rotLoc.yaw, rotLoc.pitch.coerceIn(-65f, 65f))
+            sendHeadRotationIfChanged(rotLoc.yaw, rotLoc.pitch)
+
+            val dir = beamVec.clone().multiply(1.0 / totalDist)
             val c1 = rainbowDustColors[laserStep % rainbowDustColors.size]
             val c2 = rainbowDustColors[(laserStep + 1) % rainbowDustColors.size]
             val rainbowLaserDust = Particle.DustTransition(c1, c2, 1.8f)
 
-            val hitPlayersThisTick = HashSet<UUID>()
             var d = 0.0
             while (d <= totalDist) {
                 val pt = eye.clone().add(dir.clone().multiply(d))
                 world.spawnParticle(Particle.END_ROD, pt, 2, 0.06, 0.06, 0.06, 0.01)
                 world.spawnParticle(Particle.DRAGON_BREATH, pt, 2, 0.1, 0.1, 0.1, 0.01, 1.0f)
                 world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 1, 0.08, 0.08, 0.08, 0.0, rainbowLaserDust)
-
-                pt.getNearbyPlayers(2.0).forEach { p ->
-                    if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
-                        if (hitPlayersThisTick.add(p.uniqueId)) {
-                            inflictUnavoidableHerobrineLaserDamage(p, 4.0)
-                        }
-                    }
-                }
                 d += 1.3
+            }
+
+            for (p in world.players) {
+                if (p.isDead || (p.gameMode != GameMode.SURVIVAL && p.gameMode != GameMode.ADVENTURE)) continue
+                val feet = p.location.toVector()
+                val head = p.eyeLocation.toVector()
+                val segDistSq = min(
+                    pointToSegmentDistanceSquared(feet, a, b),
+                    pointToSegmentDistanceSquared(head, a, b)
+                )
+                if (segDistSq <= 4.0 || feet.distanceSquared(b) <= 5.76) {
+                    inflictUnavoidableHerobrineLaserDamage(p, 4.0)
+                }
+            }
+
+            for (g in cachedNearbyGolems) {
+                if (!g.isValid || g.health <= 0.0) continue
+                val gMid = g.location.add(0.0, 1.4, 0.0).toVector()
+                if (pointToSegmentDistanceSquared(gMid, a, b) <= 4.0 || gMid.distanceSquared(b) <= 5.76) {
+                    damageOrKillGolem(g)
+                }
             }
 
             world.spawnParticle(Particle.FLASH, groundImpactLoc.clone().add(0.0, 0.3, 0.0), 1, 0.15, 0.15, 0.15, 0.0, c1)
@@ -1220,14 +1594,6 @@ class ActiveHerobrineFight(
                 world.playSound(groundImpactLoc, Sound.ENTITY_DRAGON_FIREBALL_EXPLODE, SoundCategory.HOSTILE, 2.8f, 1.2f)
                 world.playSound(groundImpactLoc, Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 2.2f, 0.9f)
                 world.playSound(groundImpactLoc, Sound.ITEM_MACE_SMASH_GROUND, SoundCategory.HOSTILE, 2.2f, 0.85f)
-            }
-
-            groundImpactLoc.getNearbyPlayers(2.4).forEach { p ->
-                if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
-                    if (hitPlayersThisTick.add(p.uniqueId)) {
-                        inflictUnavoidableHerobrineLaserDamage(p, 4.0)
-                    }
-                }
             }
         }
     }
@@ -1276,7 +1642,7 @@ class ActiveHerobrineFight(
                 world.playSound(arenaLoc, Sound.BLOCK_RESPAWN_ANCHOR_CHARGE, SoundCategory.HOSTILE, 2.5f, 0.7f + waveIdx * 0.15f)
                 val points = (radius * 8).toInt().coerceAtLeast(16)
                 for (i in 0 until points) {
-                    val angle = 2.0 * Math.PI * i / points
+                    val angle = 2.0 * PI * i / points
                     val pt = arenaLoc.clone().add(cos(angle) * radius, 0.2, sin(angle) * radius)
                     world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 3, 0.1, 0.1, 0.1, 0.0, deepRedTransition)
                 }
@@ -1289,32 +1655,17 @@ class ActiveHerobrineFight(
 
                     if (waveIdx == 0) {
                         world.strikeLightningEffect(arenaLoc)
-                        arenaLoc.getNearbyPlayers(2.0).forEach { p ->
-                            if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
-                                p.damage(5.0, armorIgnoreSource)
-                                if (applyWither) {
-                                    p.addPotionEffect(PotionEffect(PotionEffectType.WITHER, 200, 0, false, true, true))
-                                }
-                            }
-                        }
+                        strikePlayersAndGolemsAt(arenaLoc, 2.0, armorIgnoreSource, applyWither)
                     }
 
                     val strikes = 6 + waveIdx * 4
                     for (i in 0 until strikes) {
-                        val angle = 2.0 * Math.PI * i / strikes
+                        val angle = 2.0 * PI * i / strikes
                         val sLoc = arenaLoc.clone().add(cos(angle) * radius, 0.0, sin(angle) * radius)
                         sLoc.y = findArenaGroundY(sLoc, arenaLoc.y)
                         world.strikeLightningEffect(sLoc)
                         world.spawnParticle(Particle.DUST_COLOR_TRANSITION, sLoc.clone().add(0.0, 0.5, 0.0), 20, 0.6, 0.5, 0.6, 0.0, deepRedTransition)
-
-                        sLoc.getNearbyPlayers(2.2).forEach { p ->
-                            if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
-                                p.damage(5.0, armorIgnoreSource)
-                                if (applyWither) {
-                                    p.addPotionEffect(PotionEffect(PotionEffectType.WITHER, 200, 0, false, true, true))
-                                }
-                            }
-                        }
+                        strikePlayersAndGolemsAt(sLoc, 2.2, armorIgnoreSource, applyWither)
                     }
                 }
             }
@@ -1341,14 +1692,30 @@ class ActiveHerobrineFight(
                     world.strikeLightningEffect(groundPt)
                     world.playSound(groundPt, Sound.ENTITY_LIGHTNING_BOLT_IMPACT, SoundCategory.HOSTILE, 2.0f, 1.1f)
                     world.spawnParticle(Particle.DUST_COLOR_TRANSITION, groundPt.clone().add(0.0, 0.5, 0.0), 30, 1.0, 0.6, 1.0, 0.0, deepRedTransition)
+                    strikePlayersAndGolemsAt(groundPt, 2.6, armorIgnoreSource, applyWither)
+                }
+            }
+        }
+    }
 
-                    groundPt.getNearbyPlayers(2.6).forEach { p ->
-                        if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
-                            p.damage(5.0, armorIgnoreSource)
-                            if (applyWither) {
-                                p.addPotionEffect(PotionEffect(PotionEffectType.WITHER, 200, 0, false, true, true))
-                            }
-                        }
+    private fun strikePlayersAndGolemsAt(
+        center: Location,
+        radius: Double,
+        source: DamageSource,
+        applyWither: Boolean
+    ) {
+        val radiusSq = radius * radius
+        for (g in cachedNearbyGolems) {
+            if (g.isValid && g.health > 0.0 && g.location.distanceSquared(center) <= radiusSq) {
+                damageOrKillGolem(g)
+            }
+        }
+        for (p in world.players) {
+            if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
+                if (p.location.distanceSquared(center) <= radiusSq) {
+                    p.damage(5.0, source)
+                    if (applyWither) {
+                        p.addPotionEffect(PotionEffect(PotionEffectType.WITHER, 200, 0, false, true, true))
                     }
                 }
             }
@@ -1398,11 +1765,11 @@ class ActiveHerobrineFight(
             telegraphTask = runTimer(1L, 2L) {
                 telegraphTick += 2
                 if (isDeadOrRemoved || telegraphTick >= 30) {
-                    telegraphTask?.cancel()
+                    cancelTask(telegraphTask)
                     return@runTimer
                 }
                 for (i in 0 until 24) {
-                    val angle = 2.0 * Math.PI * i / 24
+                    val angle = 2.0 * PI * i / 24
                     val ringPt = lockedSlamLoc.clone().add(cos(angle) * slamRadius, 0.15, sin(angle) * slamRadius)
                     world.spawnParticle(Particle.DUST_COLOR_TRANSITION, ringPt, 2, 0.05, 0.05, 0.05, 0.0, deepRedTransition)
                 }
@@ -1441,29 +1808,7 @@ class ActiveHerobrineFight(
         world.playSound(slamLoc, Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 3.0f, 0.75f)
         world.spawnParticle(Particle.EXPLOSION_EMITTER, slamLoc, 1)
 
-        val radiusSq = slamRadius * slamRadius
-        val unblockableSource = DamageSource.builder(DamageType.SONIC_BOOM)
-            .withCausingEntity(mannequin)
-            .withDirectEntity(mannequin)
-            .build()
-
-        slamLoc.getNearbyLivingEntities(slamRadius, 3.5, slamRadius).forEach { victim ->
-            if (victim == mannequin) return@forEach
-            if (victim.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) return@forEach
-            if (victim is Player && (victim.isDead || (victim.gameMode != GameMode.SURVIVAL && victim.gameMode != GameMode.ADVENTURE))) {
-                return@forEach
-            }
-
-            val dx = victim.location.x - slamLoc.x
-            val dz = victim.location.z - slamLoc.z
-            if ((dx * dx + dz * dz) <= radiusSq) {
-                victim.damage(phase3SlamDamage, unblockableSource)
-
-                val kb = victim.location.toVector().subtract(slamLoc.toVector()).setY(0.0)
-                if (kb.lengthSquared() > 1e-4) kb.normalize() else kb.setX(1.0)
-                victim.velocity = victim.velocity.add(kb.multiply(1.3).setY(0.55))
-            }
-        }
+        applySlamDamageInRadius(slamLoc, phase3SlamDamage, 1.3)
     }
 
     fun executePhase2InstantLightningSlam(impactLocation: Location) {
@@ -1502,36 +1847,14 @@ class ActiveHerobrineFight(
             runLater((wave * 2).toLong()) {
                 val points = 16
                 for (i in 0 until points) {
-                    val angle = 2.0 * Math.PI * i / points
+                    val angle = 2.0 * PI * i / points
                     val pt = slamLoc.clone().add(cos(angle) * r, 0.2, sin(angle) * r)
                     world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 2, 0.1, 0.05, 0.1, 0.0, deepRedTransition)
                 }
             }
         }
 
-        val radiusSq = slamRadius * slamRadius
-        val unblockableSource = DamageSource.builder(DamageType.SONIC_BOOM)
-            .withCausingEntity(mannequin)
-            .withDirectEntity(mannequin)
-            .build()
-
-        slamLoc.getNearbyLivingEntities(slamRadius, 3.5, slamRadius).forEach { victim ->
-            if (victim == mannequin) return@forEach
-            if (victim.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) return@forEach
-            if (victim is Player && (victim.isDead || (victim.gameMode != GameMode.SURVIVAL && victim.gameMode != GameMode.ADVENTURE))) {
-                return@forEach
-            }
-
-            val dx = victim.location.x - slamLoc.x
-            val dz = victim.location.z - slamLoc.z
-            if ((dx * dx + dz * dz) <= radiusSq) {
-                victim.damage(phase2SlamDamage, unblockableSource)
-
-                val kb = victim.location.toVector().subtract(slamLoc.toVector()).setY(0.0)
-                if (kb.lengthSquared() > 1e-4) kb.normalize() else kb.setX(1.0)
-                victim.velocity = victim.velocity.add(kb.multiply(1.25).setY(0.55))
-            }
-        }
+        applySlamDamageInRadius(slamLoc, phase2SlamDamage, 1.25)
     }
 
     private fun performPhase1RedstoneSlam(target: Player) {
@@ -1556,17 +1879,17 @@ class ActiveHerobrineFight(
         telegraphTask = runTimer(1L, 2L) {
             telegraphTick += 2
             if (isDeadOrRemoved || telegraphTick >= 30) {
-                telegraphTask?.cancel()
+                cancelTask(telegraphTask)
                 return@runTimer
             }
             for (i in 0 until 24) {
-                val angle = 2.0 * Math.PI * i / 24
+                val angle = 2.0 * PI * i / 24
                 val ringPt = slamTargetLoc.clone().add(cos(angle) * slamRadius, 0.15, sin(angle) * slamRadius)
                 world.spawnParticle(Particle.DUST, ringPt, 2, 0.05, 0.05, 0.05, 0.0, redstoneDust)
             }
             val innerR = slamRadius * (1.0 - (telegraphTick / 30.0))
             for (i in 0 until 12) {
-                val angle = 2.0 * Math.PI * i / 12
+                val angle = 2.0 * PI * i / 12
                 val innerPt = slamTargetLoc.clone().add(cos(angle) * innerR, 0.15, sin(angle) * innerR)
                 world.spawnParticle(Particle.DUST, innerPt, 1, 0.0, 0.0, 0.0, 0.0, redstoneDust)
             }
@@ -1605,47 +1928,64 @@ class ActiveHerobrineFight(
                     runLater((wave * 2).toLong()) {
                         val points = 16
                         for (i in 0 until points) {
-                            val angle = 2.0 * Math.PI * i / points
+                            val angle = 2.0 * PI * i / points
                             val pt = slamTargetLoc.clone().add(cos(angle) * r, 0.2, sin(angle) * r)
                             world.spawnParticle(Particle.DUST, pt, 2, 0.1, 0.05, 0.1, 0.0, redstoneDust)
                         }
                     }
                 }
 
-                val radiusSq = slamRadius * slamRadius
-                val unblockableSource = DamageSource.builder(DamageType.SONIC_BOOM)
-                    .withCausingEntity(mannequin)
-                    .withDirectEntity(mannequin)
-                    .build()
+                applySlamDamageInRadius(slamTargetLoc, phase1SlamDamage, 1.1)
+            }
+        }
+    }
 
-                slamTargetLoc.getNearbyLivingEntities(slamRadius, 3.5, slamRadius).forEach { victim ->
-                    if (victim == mannequin) return@forEach
-                    if (victim.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) return@forEach
-                    if (victim is Player && (victim.isDead || (victim.gameMode != GameMode.SURVIVAL && victim.gameMode != GameMode.ADVENTURE))) {
-                        return@forEach
-                    }
+    private fun applySlamDamageInRadius(slamLoc: Location, damage: Double, knockbackScale: Double) {
+        val radiusSq = slamRadius * slamRadius
+        val unblockableSource = DamageSource.builder(DamageType.SONIC_BOOM)
+            .withCausingEntity(mannequin)
+            .withDirectEntity(mannequin)
+            .build()
 
-                    val dx = victim.location.x - slamTargetLoc.x
-                    val dz = victim.location.z - slamTargetLoc.z
-                    if ((dx * dx + dz * dz) <= radiusSq) {
-                        victim.damage(phase1SlamDamage, unblockableSource)
+        slamLoc.getNearbyLivingEntities(slamRadius, 3.5, slamRadius).forEach { victim ->
+            if (victim == mannequin) return@forEach
+            if (victim.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) return@forEach
+            if (victim is Player && (victim.isDead || (victim.gameMode != GameMode.SURVIVAL && victim.gameMode != GameMode.ADVENTURE))) {
+                return@forEach
+            }
 
-                        val kb = victim.location.toVector().subtract(slamTargetLoc.toVector()).setY(0.0)
-                        if (kb.lengthSquared() > 1e-4) kb.normalize() else kb.setX(1.0)
-                        victim.velocity = victim.velocity.add(kb.multiply(1.1).setY(0.5))
-                    }
+            val dx = victim.location.x - slamLoc.x
+            val dz = victim.location.z - slamLoc.z
+            if ((dx * dx + dz * dz) <= radiusSq) {
+                if (victim is IronGolem) {
+                    damageOrKillGolem(victim)
+                    return@forEach
                 }
+                victim.damage(damage, unblockableSource)
+
+                val kb = victim.location.toVector().subtract(slamLoc.toVector()).setY(0.0)
+                if (kb.lengthSquared() > 1e-4) kb.normalize() else kb.setX(1.0)
+                victim.velocity = victim.velocity.add(kb.multiply(knockbackScale).setY(0.55))
             }
         }
     }
 
     private fun terraformSlamArea(center: Location, halfSize: Int) {
-        val centerBlock = center.block
+        val cx = center.blockX
+        val cy = center.blockY
+        val cz = center.blockZ
+        val minY = world.minHeight
+        val maxY = world.maxHeight - 1
 
         for (x in -halfSize..halfSize) {
+            val bx = cx + x
             for (z in -halfSize..halfSize) {
-                for (y in -2..1) {
-                    val ground = centerBlock.getRelative(x, y, z)
+                val bz = cz + z
+                if (!world.isChunkLoaded(bx shr 4, bz shr 4)) continue
+
+                for (dy in -2..1) {
+                    val by = (cy + dy).coerceIn(minY, maxY)
+                    val ground = world.getBlockAt(bx, by, bz)
                     if (ground.type == Material.GRASS_BLOCK ||
                         ground.type == Material.MYCELIUM ||
                         ground.type == Material.PODZOL
@@ -1654,8 +1994,9 @@ class ActiveHerobrineFight(
                     }
                 }
 
-                for (y in -1..4) {
-                    val b = centerBlock.getRelative(x, y, z)
+                for (dy in -1..4) {
+                    val by = (cy + dy).coerceIn(minY, maxY)
+                    val b = world.getBlockAt(bx, by, bz)
                     if (isBreakableFoliage(b)) {
                         b.breakNaturally()
                     }
@@ -1680,19 +2021,69 @@ class ActiveHerobrineFight(
     }
 
     // ========================================================================
-    // ENDER-DRAGON STYLE DEATH ANIMATION + 32 ENCHANTED GOLDEN APPLES + TUNNELER
+    // ENDER-DRAGON STYLE DEATH ANIMATION + NON-PLAYER KILLER SUPPORT
     // ========================================================================
 
-    fun triggerDeathAnimation(killer: Player?) {
+    private fun resolveKillerInfo(killer: Entity?): KillerInfo {
+        if (killer == null) {
+            return KillerInfo("An unknown force", null, null)
+        }
+        if (killer is Player) {
+            return KillerInfo(killer.name, killer.uniqueId, EntityType.PLAYER)
+        }
+        if (plugin.dreadnoughtManager.isDreadnoughtEntity(killer)) {
+            return KillerInfo("Dreadnought Golem", null, EntityType.IRON_GOLEM)
+        }
+
+        val customMobId = killer.persistentDataContainer.get(MobKeys.MOB_ID, PersistentDataType.STRING)
+        val bossTitle = when (customMobId) {
+            "the_wither" -> "The Wither"
+            "ender_dragon" -> "The Ender Dragon"
+            "the_warden" -> "The Warden"
+            "the_traveller" -> "The Traveller"
+            "giant" -> "The Giant"
+            "world_slime" -> "The World Slime"
+            "magma_core" -> "The Magma Core"
+            else -> null
+        }
+        if (bossTitle != null) {
+            return KillerInfo(bossTitle, null, killer.type)
+        }
+
+        val customName = killer.customName()
+        if (customName != null) {
+            val plain = PlainTextComponentSerializer.plainText().serialize(customName).trim()
+            if (plain.isNotEmpty()) {
+                return KillerInfo(plain, null, killer.type)
+            }
+        }
+
+        val formattedType = killer.type.name
+            .lowercase()
+            .split("_")
+            .joinToString(" ") { word -> word.replaceFirstChar { it.uppercase() } }
+        val article = if (formattedType.firstOrNull()?.uppercaseChar() in setOf('A', 'E', 'I', 'O', 'U')) "An" else "A"
+        return KillerInfo("$article $formattedType", null, killer.type)
+    }
+
+    fun triggerDeathAnimation(killer: Entity?) {
         if (isDyingAnimation || isDeadOrRemoved) return
         isDyingAnimation = true
         isFloatingInvulnerable = true
 
+        // Snapshot killer info immediately while the killer entity is still valid
+        val killerInfo = resolveKillerInfo(killer)
+
         ensureLiveMannequin()
-        tasks.forEach { it.cancel() }
+        tasks.toList().forEach { it.cancel() }
         tasks.clear()
         activeSteves.forEach { if (it.mannequin.isValid) it.mannequin.remove() }
         activeSteves.clear()
+
+        if (!mannequin.isValid || mannequin.health <= 0.0) {
+            completeHerobrineDeath(mannequin.location.clone(), killerInfo, killEntity = false)
+            return
+        }
 
         mannequin.health = 1.0
         mannequin.setGravity(false)
@@ -1706,15 +2097,15 @@ class ActiveHerobrineFight(
         var lastAscendLoc = mannequin.location.clone()
         var tick = 0
         var deathTask: BukkitTask? = null
-        deathTask = Bukkit.getScheduler().runTaskTimer(plugin, Runnable {
+        deathTask = runTimer(1L, 1L) {
             tick++
             if (!ensureLiveMannequin() || tick >= 120) {
-                deathTask?.cancel()
+                cancelTask(deathTask)
                 if (mannequin.isValid) {
                     lastAscendLoc = mannequin.location.clone()
                 }
-                completeHerobrineDeath(lastAscendLoc, killer)
-                return@Runnable
+                completeHerobrineDeath(lastAscendLoc, killerInfo, killEntity = true)
+                return@runTimer
             }
 
             val nextLoc = mannequin.location.add(0.0, 0.06, 0.0)
@@ -1751,10 +2142,17 @@ class ActiveHerobrineFight(
                 world.spawnParticle(Particle.END_ROD, mannequin.location.add(0.0, 1.0, 0.0), 15, 0.6, 0.8, 0.6, 0.15)
                 world.spawnParticle(Particle.FLASH, mannequin.location.add(0.0, 1.0, 0.0), 1, 0.0, 0.0, 0.0, 0.0, Color.WHITE)
             }
-        }, 1L, 1L)
+        }
     }
 
-    private fun completeHerobrineDeath(finalAscensionLoc: Location, killer: Player?) {
+    fun completeImmediateDeathFromEntityDeathEvent(killer: Entity?) {
+        if (isDyingAnimation || isDeadOrRemoved) return
+        isDyingAnimation = true
+        val killerInfo = resolveKillerInfo(killer)
+        completeHerobrineDeath(mannequin.location.clone(), killerInfo, killEntity = false)
+    }
+
+    private fun completeHerobrineDeath(finalAscensionLoc: Location, killerInfo: KillerInfo, killEntity: Boolean) {
         try {
             world.playSound(finalAscensionLoc, Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 4.0f, 0.7f)
             world.playSound(finalAscensionLoc, Sound.UI_TOAST_CHALLENGE_COMPLETE, SoundCategory.PLAYERS, 2.0f, 1.0f)
@@ -1762,7 +2160,6 @@ class ActiveHerobrineFight(
             world.spawnParticle(Particle.FLASH, finalAscensionLoc, 4, 0.0, 0.0, 0.0, 0.0, Color.WHITE)
             world.spawnParticle(Particle.END_ROD, finalAscensionLoc, 200, 2.0, 2.0, 2.0, 0.35)
 
-            // Guaranteed drops right at Herobrine's actual death location floor
             val dropFloorY = findArenaGroundY(finalAscensionLoc, spawnOrigin.y)
             val dropLoc = Location(world, finalAscensionLoc.x, dropFloorY + 0.8, finalAscensionLoc.z)
 
@@ -1781,9 +2178,12 @@ class ActiveHerobrineFight(
 
             ExperienceUtil.spawnLevelOrbs(dropLoc, levels = config.expLevelsDropped, orbCount = 30)
 
-            val killerName = killer?.name ?: "A player"
-            Bukkit.broadcast("<white>$killerName has slain Herobrine.</white>".mm())
-            DiscordSrvHook.sendHerobrineSlainByPlayer(killerName, killer?.uniqueId)
+            Bukkit.broadcast("<white>${killerInfo.displayName} has slain Herobrine.</white>".mm())
+            DiscordSrvHook.sendHerobrineSlainByEntity(
+                killerName = killerInfo.displayName,
+                playerUuid = killerInfo.playerUuid,
+                entityType = killerInfo.entityType
+            )
 
             Bukkit.getScheduler().runTaskLater(plugin, Runnable {
                 Bukkit.broadcast("<yellow>Herobrine has left the game.</yellow>".mm())
@@ -1791,7 +2191,7 @@ class ActiveHerobrineFight(
                 HerobrinePacketController.broadcastTablistRemove(tablistUuid)
             }, 20L)
         } finally {
-            forceCleanup(killEntity = true, removeTablistImmediately = false)
+            forceCleanup(killEntity = killEntity, removeTablistImmediately = false)
             plugin.herobrineManager.activeFights.remove(mannequinId)
         }
     }
@@ -1825,28 +2225,72 @@ class ActiveHerobrineFight(
         }
     }
 
+    private fun pointToSegmentDistanceSquared(p: Vector, a: Vector, b: Vector): Double {
+        val abX = b.x - a.x
+        val abY = b.y - a.y
+        val abZ = b.z - a.z
+        val abLenSq = abX * abX + abY * abY + abZ * abZ
+        if (abLenSq < 1e-6) return p.distanceSquared(a)
+        val apX = p.x - a.x
+        val apY = p.y - a.y
+        val apZ = p.z - a.z
+        val t = ((apX * abX + apY * abY + apZ * abZ) / abLenSq).coerceIn(0.0, 1.0)
+        val dx = p.x - (a.x + abX * t)
+        val dy = p.y - (a.y + abY * t)
+        val dz = p.z - (a.z + abZ * t)
+        return dx * dx + dy * dy + dz * dz
+    }
+
     private fun findArenaGroundY(loc: Location, referenceY: Double = spawnOrigin.y): Double {
-        val baseBlock = Location(world, loc.x, referenceY, loc.z).block
+        val bx = loc.blockX
+        val bz = loc.blockZ
+        if (!world.isChunkLoaded(bx shr 4, bz shr 4)) return referenceY
+
+        val baseY = referenceY.toInt()
+        val minY = world.minHeight + 1
+        val maxY = world.maxHeight - 2
+
         for (dy in 5 downTo -12) {
-            val ground = baseBlock.getRelative(0, dy - 1, 0)
-            val feet = baseBlock.getRelative(0, dy, 0)
-            val head = baseBlock.getRelative(0, dy + 1, 0)
+            val y = (baseY + dy).coerceIn(minY, maxY)
+            val ground = world.getBlockAt(bx, y - 1, bz)
+            val feet = world.getBlockAt(bx, y, bz)
+            val head = world.getBlockAt(bx, y + 1, bz)
             if (ground.type.isSolid && !ground.isLiquid && feet.isPassable && head.isPassable) {
-                return feet.y.toDouble()
+                return y.toDouble()
             }
         }
         return referenceY
     }
 
+    private fun collectSurvivalPlayersWithin(center: Location, radius: Double): List<Player> {
+        val radiusSq = radius * radius
+        val result = mutableListOf<Player>()
+        for (p in world.players) {
+            if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
+                if (p.location.distanceSquared(center) <= radiusSq) {
+                    result.add(p)
+                }
+            }
+        }
+        return result
+    }
+
     private fun pickRandomOrSolePlayer(): Player? {
         val maxDistSq = config.maxCombatDistance * config.maxCombatDistance
-        val players = mannequin.location.getNearbyPlayers(config.followRange)
-            .filter {
-                !it.isDead &&
-                        (it.gameMode == GameMode.SURVIVAL || it.gameMode == GameMode.ADVENTURE) &&
-                        it.location.distanceSquared(spawnOrigin) <= maxDistSq
+        val followSq = config.followRange * config.followRange
+        val mLoc = mannequin.location
+        val candidates = mutableListOf<Player>()
+
+        for (p in world.players) {
+            if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
+                if (p.location.distanceSquared(mLoc) <= followSq &&
+                    p.location.distanceSquared(spawnOrigin) <= maxDistSq
+                ) {
+                    candidates.add(p)
+                }
             }
-        return players.randomOrNull()
+        }
+        return if (candidates.isNotEmpty()) candidates.random() else null
     }
 
     private fun resolveSummonerOrNearest(): Player? {
@@ -1884,8 +2328,20 @@ class ActiveHerobrineFight(
             val yaw = rotLoc.yaw
             val pitch = rotLoc.pitch.coerceIn(-45f, 45f)
             mannequin.setRotation(yaw, pitch)
-            HerobrinePacketController.broadcastHeadRotation(mannequin.entityId, world.players, yaw, pitch)
+            sendHeadRotationIfChanged(yaw, pitch)
         }
+    }
+
+    private fun sendHeadRotationIfChanged(yaw: Float, pitch: Float) {
+        if (!lastSentHeadYaw.isNaN() &&
+            abs(yaw - lastSentHeadYaw) < 0.5f &&
+            abs(pitch - lastSentHeadPitch) < 0.5f
+        ) {
+            return
+        }
+        lastSentHeadYaw = yaw
+        lastSentHeadPitch = pitch
+        HerobrinePacketController.broadcastHeadRotation(mannequin.entityId, world.players, yaw, pitch)
     }
 
     fun onKilledByPlayer(killer: Player?) {
@@ -1894,8 +2350,10 @@ class ActiveHerobrineFight(
 
     fun forceCleanup(killEntity: Boolean, removeTablistImmediately: Boolean = true) {
         isDeadOrRemoved = true
-        tasks.forEach { it.cancel() }
+        tasks.toList().forEach { it.cancel() }
         tasks.clear()
+        lastGolemSwingTick.clear()
+        cachedNearbyGolems = emptyList()
 
         world.setStorm(false)
         world.isThundering = false
@@ -1913,7 +2371,10 @@ class ActiveHerobrineFight(
         activeSteves.clear()
 
         world.entities.forEach { ent ->
-            if (ent.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) {
+            val pdc = ent.persistentDataContainer
+            if (pdc.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE) ||
+                pdc.has(MobKeys.HEROBRINE_TRIDENT, PersistentDataType.BYTE)
+            ) {
                 ent.remove()
             }
         }
@@ -1934,7 +2395,14 @@ class ActiveHerobrineFight(
     }
 
     private fun runLater(delay: Long, action: () -> Unit): BukkitTask {
-        val task = Bukkit.getScheduler().runTaskLater(plugin, Runnable(action), delay)
+        lateinit var task: BukkitTask
+        task = Bukkit.getScheduler().runTaskLater(plugin, Runnable {
+            try {
+                if (!isDeadOrRemoved) action()
+            } finally {
+                tasks.remove(task)
+            }
+        }, delay)
         tasks.add(task)
         return task
     }
@@ -1943,5 +2411,11 @@ class ActiveHerobrineFight(
         val task = Bukkit.getScheduler().runTaskTimer(plugin, Runnable(action), delay, period)
         tasks.add(task)
         return task
+    }
+
+    private fun cancelTask(task: BukkitTask?) {
+        if (task == null) return
+        task.cancel()
+        tasks.remove(task)
     }
 }

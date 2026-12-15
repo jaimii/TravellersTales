@@ -19,7 +19,6 @@ class WitherManager(private val plugin: TravellersTales) {
         private set
 
     fun reloadConfig() {
-        plugin.reloadConfig()
         config = WitherConfig.load(plugin.config)
         activeFight?.config = config
     }
@@ -29,20 +28,20 @@ class WitherManager(private val plugin: TravellersTales) {
 
         // Enforce Singleton Wither Rule
         val current = activeFight
-        if (current != null && current.wither.isValid && !current.wither.isDead && current.wither != wither) {
+        if (current != null && current.wither.health > 0.0 && current.witherId != wither.uniqueId) {
             refundAndRemoveExtraWither(wither)
             return
         }
 
         // Check optional Bad Omen requirement
         if (config.requireBadOmen) {
-            val summoner = wither.location.getNearbyPlayers(50.0).firstOrNull {
-                it.hasPotionEffect(PotionEffectType.BAD_OMEN)
-            }
-            if (summoner == null) return
+            val wLoc = wither.location
+            val summoner = wither.world.players.firstOrNull {
+                it.location.distanceSquared(wLoc) <= 2500.0 && it.hasPotionEffect(PotionEffectType.BAD_OMEN)
+            } ?: return
 
             summoner.removePotionEffect(PotionEffectType.BAD_OMEN)
-            wither.world.playSound(wither.location, Sound.ENTITY_WITHER_SPAWN, SoundCategory.MASTER, 1f, 0.1f)
+            wither.world.playSound(wLoc, Sound.ENTITY_WITHER_SPAWN, SoundCategory.MASTER, 1f, 0.1f)
         }
 
         val fight = ActiveWitherFight(plugin, wither, config)
@@ -55,20 +54,22 @@ class WitherManager(private val plugin: TravellersTales) {
         val world = extraWither.world
 
         world.dropItem(loc, ItemStack(Material.WITHER_SKELETON_SKULL, 3)) {
-            it.isInvulnerable = true
+            it.setInvulnerable(true)
             it.velocity = Vector(0.0, 0.45, 0.0)
         }
         world.dropItem(loc, ItemStack(Material.SOUL_SAND, 4)) {
-            it.isInvulnerable = true
+            it.setInvulnerable(true)
             it.velocity = Vector(0.0, 0.35, 0.0)
         }
 
         world.playSound(loc, Sound.BLOCK_NOTE_BLOCK_DIDGERIDOO, SoundCategory.MASTER, 1f, 0.8f)
-        loc.getNearbyPlayers(20.0).forEach { p ->
-            p.stopSound(Sound.ENTITY_WITHER_SPAWN, SoundCategory.HOSTILE)
-            p.sendMessage(
-                "<bold><#322A32>[ᴛʜᴇ ᴡɪᴛʜᴇʀ] </#322A32><#8F09CE>There can only be </#8F09CE><#3C1650>ONE</#3C1650></bold>".mm()
-            )
+        for (p in world.players) {
+            if (p.location.distanceSquared(loc) <= 400.0) {
+                p.stopSound(Sound.ENTITY_WITHER_SPAWN, SoundCategory.HOSTILE)
+                p.sendMessage(
+                    "<bold><#322A32>[ᴛʜᴇ ᴡɪᴛʜᴇʀ] </#322A32><#8F09CE>There can only be </#8F09CE><#3C1650>ONE</#3C1650></bold>".mm()
+                )
+            }
         }
         extraWither.remove()
     }

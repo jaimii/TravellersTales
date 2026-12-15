@@ -3,6 +3,7 @@ package project.kompass.travellersTales.boss.herobrine
 import github.scarsz.discordsrv.DiscordSRV
 import github.scarsz.discordsrv.dependencies.jda.api.EmbedBuilder
 import org.bukkit.Bukkit
+import org.bukkit.entity.EntityType
 import java.awt.Color
 import java.util.UUID
 
@@ -21,23 +22,46 @@ object DiscordSrvHook {
         Bukkit.getPluginManager().isPluginEnabled("DiscordSRV")
 
     private fun resolvePlayerAvatarUrl(playerName: String, playerUuid: UUID?): String {
+        val safeFallback = if (playerUuid != null) {
+            "https://mc-heads.net/avatar/$playerUuid/128.png"
+        } else {
+            HEROBRINE_AVATAR_URL
+        }
         return runCatching {
             val player = playerUuid?.let { Bukkit.getPlayer(it) } ?: Bukkit.getPlayerExact(playerName)
             if (player != null) {
                 DiscordSRV.getAvatarUrl(player)
             } else {
-                "https://mc-heads.net/avatar/${playerUuid ?: playerName}/128.png"
+                safeFallback
             }
-        }.getOrDefault("https://mc-heads.net/avatar/${playerUuid ?: playerName}/128.png")
+        }.getOrDefault(safeFallback)
     }
 
-    private fun sendEmbed(authorText: String, iconUrl: String, color: Color, description: String? = null) {
+    private fun resolveEntityAvatarUrl(entityType: EntityType?): String {
+        return when (entityType) {
+            EntityType.IRON_GOLEM -> "https://mc-heads.net/avatar/MHF_Golem/128.png"
+            EntityType.WITHER, EntityType.WITHER_SKELETON -> "https://mc-heads.net/avatar/MHF_WSkeleton/128.png"
+            EntityType.ENDER_DRAGON -> "https://mc-heads.net/avatar/MHF_EnderDragon/128.png"
+            EntityType.ZOMBIE, EntityType.GIANT, EntityType.HUSK, EntityType.DROWNED ->
+                "https://mc-heads.net/avatar/MHF_Zombie/128.png"
+            EntityType.SKELETON, EntityType.STRAY -> "https://mc-heads.net/avatar/MHF_Skeleton/128.png"
+            EntityType.SLIME -> "https://mc-heads.net/avatar/MHF_Slime/128.png"
+            EntityType.MAGMA_CUBE -> "https://mc-heads.net/avatar/MHF_LavaSlime/128.png"
+            EntityType.BLAZE -> "https://mc-heads.net/avatar/MHF_Blaze/128.png"
+            EntityType.CREEPER -> "https://mc-heads.net/avatar/MHF_Creeper/128.png"
+            EntityType.ENDERMAN -> "https://mc-heads.net/avatar/MHF_Enderman/128.png"
+            else -> HEROBRINE_AVATAR_URL
+        }
+    }
+
+    private fun sendEmbed(authorText: String, iconUrl: String?, color: Color, description: String? = null) {
         if (!isDiscordSrvEnabled()) return
         runCatching {
             val channel = DiscordSRV.getPlugin().mainTextChannel ?: return
+            val safeIcon = iconUrl?.takeIf { it.isNotBlank() && !it.contains(' ') }
             val embed = EmbedBuilder()
                 .setColor(color)
-                .setAuthor(authorText, null, iconUrl)
+                .setAuthor(authorText, null, safeIcon)
                 .apply {
                     if (!description.isNullOrBlank()) {
                         setDescription(description)
@@ -75,9 +99,21 @@ object DiscordSrvHook {
     }
 
     fun sendHerobrineSlainByPlayer(playerName: String, playerUuid: UUID? = null) {
-        val avatarUrl = resolvePlayerAvatarUrl(playerName, playerUuid)
+        sendHerobrineSlainByEntity(playerName, playerUuid, EntityType.PLAYER)
+    }
+
+    fun sendHerobrineSlainByEntity(
+        killerName: String,
+        playerUuid: UUID? = null,
+        entityType: EntityType? = null
+    ) {
+        val avatarUrl = if (playerUuid != null || entityType == EntityType.PLAYER) {
+            resolvePlayerAvatarUrl(killerName, playerUuid)
+        } else {
+            resolveEntityAvatarUrl(entityType)
+        }
         sendEmbed(
-            authorText = "$playerName has slain Herobrine.",
+            authorText = "$killerName has slain Herobrine.",
             iconUrl = avatarUrl,
             color = VICTORY_COLOR
         )

@@ -1,9 +1,10 @@
 package project.kompass.travellersTales.boss.traveller
 
 import org.bukkit.*
+import org.bukkit.entity.Entity
 import org.bukkit.entity.EntityType
+import org.bukkit.entity.Mannequin
 import org.bukkit.entity.Player
-import org.bukkit.entity.WitherSkeleton
 import org.bukkit.event.entity.CreatureSpawnEvent
 import org.bukkit.inventory.ItemStack
 import org.bukkit.persistence.PersistentDataType
@@ -12,6 +13,7 @@ import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.BiomeValidator
 import project.kompass.travellersTales.util.mm
 import java.util.UUID
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
@@ -22,6 +24,7 @@ class TravellerManager(private val plugin: TravellersTales) {
     var config: TravellerConfig = TravellerConfig.load(plugin.config)
         private set
 
+    val skinUtil: TravellerSkinUtil = TravellerSkinUtil(plugin)
     val activeFights = HashMap<UUID, ActiveTravellerFight>()
     private val lastActivityMillis = HashMap<UUID, Long>()
     private val deferredToDay = HashMap<UUID, Long>()
@@ -30,6 +33,8 @@ class TravellerManager(private val plugin: TravellersTales) {
     private val dragonAdvancementKey = NamespacedKey.minecraft("end/kill_dragon")
 
     fun init() {
+        skinUtil.init()
+
         Bukkit.getScheduler().runTaskTimer(plugin, Runnable {
             if (!config.enabled) return@Runnable
             checkNightQueueAndSpawn()
@@ -37,7 +42,6 @@ class TravellerManager(private val plugin: TravellersTales) {
     }
 
     fun reloadConfig() {
-        plugin.reloadConfig()
         config = TravellerConfig.load(plugin.config)
         activeFights.values.forEach { fight ->
             fight.config = config
@@ -47,6 +51,10 @@ class TravellerManager(private val plugin: TravellersTales) {
 
     fun recordPlayerActivity(player: Player) {
         lastActivityMillis[player.uniqueId] = System.currentTimeMillis()
+    }
+
+    fun removePlayerActivity(playerId: UUID) {
+        lastActivityMillis.remove(playerId)
     }
 
     fun isPlayerAfk(player: Player): Boolean {
@@ -76,11 +84,6 @@ class TravellerManager(private val plugin: TravellersTales) {
 
     fun isDaytime(): Boolean = !isNighttime()
 
-    /**
-     * Shared check for both Traveller and Giant:
-     * Returns true if the player is currently within their 3-day deferral window
-     * after fighting/killing any boss or being killed by any boss.
-     */
     fun isDeferredByRecentBoss(player: Player): Boolean {
         val deferUntilDay = player.persistentDataContainer.get(
             MobKeys.NIGHT_BOSS_DEFER_UNTIL_DAY,
@@ -95,11 +98,6 @@ class TravellerManager(private val plugin: TravellersTales) {
         return true
     }
 
-    /**
-     * Defers both The Traveller and The Giant from naturally spawning for [player]
-     * for 3 full days (`currentDay + 3L`).
-     * Called whenever any boss is killed or kills a player.
-     */
     fun deferNaturalBossesForThreeDays(player: Player) {
         val targetDay = getCurrentDayNumber() + 3L
         player.persistentDataContainer.set(
@@ -142,7 +140,11 @@ class TravellerManager(private val plugin: TravellersTales) {
     }
 
     private fun checkNightQueueAndSpawn() {
-        if (activeFights.values.any { !it.entity.isDead }) return
+        if (lastActivityMillis.size > 64) {
+            lastActivityMillis.keys.removeIf { Bukkit.getPlayer(it) == null }
+        }
+
+        if (activeFights.values.any { it.entity.health > 0.0 }) return
         if (!isNighttime()) return
         val currentDay = getCurrentDayNumber()
         if (lastSpawnedNightDay == currentDay) return
@@ -153,8 +155,6 @@ class TravellerManager(private val plugin: TravellersTales) {
             if (player.isDead || (player.gameMode != GameMode.SURVIVAL && player.gameMode != GameMode.ADVENTURE)) continue
             if (!hasKilledEnderDragon(player)) continue
             if (isOnFiveDayCooldown(player)) continue
-
-            // Prevent spawning within 3 days of any boss kill / player death to a boss
             if (isDeferredByRecentBoss(player)) continue
             if (plugin.giantManager.isPlayerEngagedOrSpawnedTonight(player)) continue
 
@@ -214,43 +214,50 @@ class TravellerManager(private val plugin: TravellersTales) {
 
     private fun findSafeSpawnNear(playerLoc: Location): Location? {
         val world = playerLoc.world ?: return null
+        val minY = world.minHeight + 1
+        val maxY = world.maxHeight - 2
 
         repeat(30) {
-            val angle = Random.nextDouble(0.0, 2.0 * Math.PI)
+            val angle = Random.nextDouble(0.0, 2.0 * PI)
             val dist = Random.nextDouble(32.0, 48.0)
             val x = (playerLoc.x + cos(angle) * dist).toInt()
             val z = (playerLoc.z + sin(angle) * dist).toInt()
 
+            if (!world.isChunkLoaded(x shr 4, z shr 4)) return@repeat
             if (world.environment == World.Environment.NORMAL && abs(x) <= 250 && abs(z) <= 250) {
                 return@repeat
             }
 
             if (world.environment == World.Environment.NORMAL) {
-                val y = world.getHighestBlockYAt(x, z) + 1
+                val highestY = world.getHighestBlockYAt(x, z)
+                val y = (highestY + 1).coerceIn(minY, maxY)
                 val candidate = Location(world, x + 0.5, y.toDouble(), z + 0.5)
                 if (!BiomeValidator.isValidTravellerBiome(candidate)) {
                     return@repeat
                 }
 
-                val block = candidate.block
-                val ground = block.getRelative(0, -1, 0)
-                val isOutside = block.y >= world.getHighestBlockYAt(x, z)
-                val isDark = block.lightFromBlocks <= 7
+                val feet = world.getBlockAt(x, y, z)
+                val head = world.getBlockAt(x, y + 1, z)
+                val ground = world.getBlockAt(x, y - 1, z)
+                val isOutside = y >= highestY
+                val isDark = feet.lightFromBlocks <= 7
 
                 if (isOutside && isDark && ground.type.isSolid && !ground.isLiquid &&
-                    block.isPassable && block.getRelative(0, 1, 0).isPassable
+                    feet.isPassable && head.isPassable
                 ) {
                     return candidate
                 }
             } else {
-                val baseCheck = Location(world, x + 0.5, playerLoc.y, z + 0.5)
+                val baseY = playerLoc.blockY
                 for (dy in 4 downTo -5) {
-                    val check = baseCheck.clone().add(0.0, dy.toDouble(), 0.0)
-                    val ground = check.clone().add(0.0, -1.0, 0.0).block
+                    val y = (baseY + dy).coerceIn(minY, maxY)
+                    val ground = world.getBlockAt(x, y - 1, z)
+                    val feet = world.getBlockAt(x, y, z)
+                    val head = world.getBlockAt(x, y + 1, z)
                     if (ground.type.isSolid && !ground.isLiquid && ground.type != Material.BEDROCK &&
-                        check.block.isPassable && check.clone().add(0.0, 1.0, 0.0).block.isPassable
+                        feet.isPassable && head.isPassable
                     ) {
-                        return check
+                        return Location(world, x + 0.5, y.toDouble(), z + 0.5)
                     }
                 }
             }
@@ -260,10 +267,34 @@ class TravellerManager(private val plugin: TravellersTales) {
 
     fun spawnTraveller(location: Location, huntedPlayerId: UUID? = null): ActiveTravellerFight {
         val world = requireNotNull(location.world) { "World cannot be null" }
-        val skeleton = world.spawn(location, WitherSkeleton::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM)
-        val fight = ActiveTravellerFight(plugin, skeleton, config, huntedPlayerId)
-        activeFights[skeleton.uniqueId] = fight
+        val targetPlayer: Player? = huntedPlayerId?.let { Bukkit.getPlayer(it) } ?: run {
+            var nearest: Player? = null
+            var bestSq = Double.MAX_VALUE
+            for (p in world.players) {
+                val dSq = p.location.distanceSquared(location)
+                if (dSq < bestSq) {
+                    bestSq = dSq
+                    nearest = p
+                }
+            }
+            nearest
+        }
+
+        val profileUuid = UUID.randomUUID()
+        val immediate = skinUtil.createImmediateProfile(targetPlayer, profileUuid)
+
+        val mannequin = world.spawn(location, Mannequin::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM) { m ->
+            m.profile = immediate.profile
+        }
+
+        val fight = ActiveTravellerFight(plugin, mannequin, config, huntedPlayerId, profileUuid)
+        activeFights[mannequin.uniqueId] = fight
         fight.start()
+
+        // Asynchronously verify/fetch authoritative SkinsRestorer / Mojang skin (skips update if identical)
+        if (targetPlayer != null) {
+            skinUtil.resolveAndApplyAsync(mannequin, profileUuid, targetPlayer, immediate.appliedSkin)
+        }
 
         Bukkit.broadcast(config.spawnAnnouncement.mm())
         return fight
@@ -299,9 +330,9 @@ class TravellerManager(private val plugin: TravellersTales) {
         fight.playRiftVanishAndCleanup()
     }
 
-    fun getFight(entity: org.bukkit.entity.Entity): ActiveTravellerFight? {
+    fun getFight(entity: Entity): ActiveTravellerFight? {
         val fight = activeFights[entity.uniqueId]
-        if (fight != null && entity is WitherSkeleton && entity.isValid && fight.entity !== entity) {
+        if (fight != null && entity is Mannequin && entity.isValid && fight.entity !== entity) {
             fight.rebindEntity(entity)
         }
         return fight
@@ -328,5 +359,10 @@ class TravellerManager(private val plugin: TravellersTales) {
     fun runFixRoutine() {
         activeFights.values.toList().forEach { it.forceCleanup(killEntity = true) }
         activeFights.clear()
+    }
+
+    fun shutdown() {
+        runFixRoutine()
+        skinUtil.close()
     }
 }
