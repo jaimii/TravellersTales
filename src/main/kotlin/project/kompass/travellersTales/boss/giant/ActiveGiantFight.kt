@@ -67,7 +67,7 @@ class ActiveGiantFight(
 
         // Giant is despawnable when its chunk unloads (GiantListener resets the player's timer cleanly)
         giant.isPersistent = false
-        giant.removeWhenFarAway = true
+        giant.isPersistenceRequired = false
 
         giant.getAttribute(Attribute.MAX_HEALTH)?.baseValue = config.maxHealth
         giant.health = config.maxHealth

@@ -148,6 +148,7 @@ class ActiveTravellerFight(
 
         entity.isPersistent = false
         entity.isGlowing = true
+        entity.fireTicks = 0
 
         entity.getAttribute(Attribute.MAX_HEALTH)?.baseValue = config.maxHealth
         entity.health = config.maxHealth
@@ -157,6 +158,11 @@ class ActiveTravellerFight(
         entity.getAttribute(Attribute.KNOCKBACK_RESISTANCE)?.baseValue = 0.6
         entity.getAttribute(Attribute.SAFE_FALL_DISTANCE)?.baseValue = 100.0
         entity.getAttribute(Attribute.FALL_DAMAGE_MULTIPLIER)?.baseValue = 0.0
+
+        // Permanent fire immunity
+        entity.addPotionEffect(
+            PotionEffect(PotionEffectType.FIRE_RESISTANCE, PotionEffect.INFINITE_DURATION, 0, true, false, false)
+        )
     }
 
     private fun equipWayfinderNetheriteAndShield() {
@@ -206,20 +212,37 @@ class ActiveTravellerFight(
     }
 
     private fun scheduleCoreLoops() {
-        // 1-Tick Loop: Smooth Mannequin Stalking (unprovoked) or Combat Pursuit & Mace Melee (provoked)
+        // 1-Tick Loop: Fire suppression, Water buoyancy/swimming, Stalking, or Combat Pursuit & Melee
         runTimer(1L, 1L) {
             if (isCleanedUp || !entity.isValid || entity.health <= 0.0) return@runTimer
             if (meleeCooldownTicks > 0) meleeCooldownTicks--
             if (targetScanCooldownTicks > 0) targetScanCooldownTicks--
+
+            // Extinguish fire immediately so he never visually burns
+            if (entity.fireTicks > 0) {
+                entity.fireTicks = 0
+            }
+
             if (isTeleporting || isSpinning) return@runTimer
 
+            val mLoc = entity.location
+            val swimVelocityY = computeWaterSwimY(mLoc)
+
             if (!isProvoked) {
-                val player = resolveHuntedPlayer() ?: resolveNearestSurvivalPlayerCached() ?: return@runTimer
-                faceTarget(player.eyeLocation)
-                tickStalkingMovement(player)
+                val player = resolveHuntedPlayer() ?: resolveNearestSurvivalPlayerCached()
+                if (player != null) {
+                    faceTarget(player.eyeLocation)
+                    tickStalkingMovement(player, swimVelocityY)
+                } else if (swimVelocityY != null) {
+                    entity.velocity = Vector(0.0, swimVelocityY, 0.0)
+                }
             } else {
-                val target = resolveCombatTarget() ?: return@runTimer
-                tickCombatPursuitAndMelee(target)
+                val target = resolveCombatTarget()
+                if (target != null) {
+                    tickCombatPursuitAndMelee(target, swimVelocityY)
+                } else if (swimVelocityY != null) {
+                    entity.velocity = Vector(0.0, swimVelocityY, 0.0)
+                }
             }
         }
 
@@ -279,34 +302,72 @@ class ActiveTravellerFight(
     }
 
     // ========================================================================
-    // STALKING, PROVOCATION & ACTIVE COMBAT PURSUIT (ZERO-ALLOCATION MATH)
+    // WATER SWIMMING, STALKING & ACTIVE COMBAT PURSUIT (ZERO-ALLOCATION MATH)
     // ========================================================================
 
-    private fun tickStalkingMovement(player: Player) {
+    private fun isWaterBlock(x: Int, y: Int, z: Int): Boolean {
+        if (!world.isChunkLoaded(x shr 4, z shr 4)) return false
+        val clampedY = y.coerceIn(world.minHeight, world.maxHeight - 1)
+        val type = world.getBlockAt(x, clampedY, z).type
+        return type == Material.WATER || type == Material.BUBBLE_COLUMN
+    }
+
+    /**
+     * Returns an upward swim velocity when The Traveller is in water so he always rises
+     * to and stays afloat on the surface; returns null when on dry land.
+     */
+    private fun computeWaterSwimY(mLoc: Location): Double? {
+        val bx = mLoc.blockX
+        val by = mLoc.blockY
+        val bz = mLoc.blockZ
+
+        val feetInWater = entity.isInWater || isWaterBlock(bx, by, bz)
+        if (!feetInWater) return null
+
+        if (entity.remainingAir < entity.maximumAir) {
+            entity.remainingAir = entity.maximumAir
+        }
+
+        val chestInWater = isWaterBlock(bx, (mLoc.y + 0.9).toInt(), bz)
+        val eyeInWater = isWaterBlock(bx, (mLoc.y + 1.5).toInt(), bz)
+
+        return when {
+            eyeInWater -> 0.24   // Submerged: actively swim strongly upward
+            chestInWater -> 0.14 // Neck/chest in water: rise smoothly to surface
+            else -> 0.05         // Floating right at the surface
+        }
+    }
+
+    private fun tickStalkingMovement(player: Player, swimVelocityY: Double?) {
         val mLoc = entity.location
         val pLoc = player.location
         val dx = pLoc.x - mLoc.x
         val dz = pLoc.z - mLoc.z
         val distSq = dx * dx + dz * dz
-        if (distSq < 1e-4) return
+        if (distSq < 1e-4) {
+            if (swimVelocityY != null) {
+                entity.velocity = Vector(0.0, swimVelocityY, 0.0)
+            }
+            return
+        }
 
         when {
             distSq < 121.0 -> { // Closer than 11 blocks -> back away eerily
                 val invDist = -1.0 / sqrt(distSq)
-                applyHorizontalStep(mLoc, dx * invDist, dz * invDist, 0.22)
+                applyHorizontalStep(mLoc, dx * invDist, dz * invDist, 0.22, swimVelocityY)
             }
             distSq > 324.0 -> { // Further than 18 blocks -> creep closer
                 val invDist = 1.0 / sqrt(distSq)
-                applyHorizontalStep(mLoc, dx * invDist, dz * invDist, 0.26)
+                applyHorizontalStep(mLoc, dx * invDist, dz * invDist, 0.26, swimVelocityY)
             }
             else -> {
-                val curY = entity.velocity.y
-                entity.velocity = Vector(0.0, if (curY > 0.0) 0.0 else curY, 0.0)
+                val curY = swimVelocityY ?: entity.velocity.y.coerceAtMost(0.0)
+                entity.velocity = Vector(0.0, curY, 0.0)
             }
         }
     }
 
-    private fun tickCombatPursuitAndMelee(target: LivingEntity) {
+    private fun tickCombatPursuitAndMelee(target: LivingEntity, swimVelocityY: Double?) {
         currentCombatTarget = target
         faceTarget(target.eyeLocation)
 
@@ -318,7 +379,9 @@ class ActiveTravellerFight(
 
         if (distSq > 5.5) {
             val invDist = 1.0 / sqrt(distSq)
-            applyHorizontalStep(mLoc, dx * invDist, dz * invDist, config.movementSpeed.coerceAtLeast(0.28))
+            applyHorizontalStep(mLoc, dx * invDist, dz * invDist, config.movementSpeed.coerceAtLeast(0.28), swimVelocityY)
+        } else if (swimVelocityY != null) {
+            entity.velocity = Vector(0.0, swimVelocityY, 0.0)
         }
 
         if (distSq <= 9.0 && abs(tLoc.y - mLoc.y) <= 2.5 && meleeCooldownTicks <= 0) {
@@ -329,18 +392,29 @@ class ActiveTravellerFight(
         }
     }
 
-    private fun applyHorizontalStep(currentLoc: Location, dirX: Double, dirZ: Double, speed: Double) {
-        val aheadX = (currentLoc.x + dirX).toInt()
-        val aheadY = currentLoc.blockY
-        val aheadZ = (currentLoc.z + dirZ).toInt()
-        val jumpY = if (entity.isOnGround && world.isChunkLoaded(aheadX shr 4, aheadZ shr 4)) {
-            val aheadBlock = world.getBlockAt(aheadX, aheadY, aheadZ)
-            val aboveBlock = world.getBlockAt(aheadX, (aheadY + 1).coerceAtMost(world.maxHeight - 1), aheadZ)
-            if (aheadBlock.type.isSolid && aboveBlock.isPassable) 0.42 else entity.velocity.y
+    private fun applyHorizontalStep(
+        currentLoc: Location,
+        dirX: Double,
+        dirZ: Double,
+        speed: Double,
+        swimVelocityY: Double?
+    ) {
+        val yVel = if (swimVelocityY != null) {
+            swimVelocityY
         } else {
-            entity.velocity.y
+            val aheadX = (currentLoc.x + dirX).toInt()
+            val aheadY = currentLoc.blockY
+            val aheadZ = (currentLoc.z + dirZ).toInt()
+            if (entity.isOnGround && world.isChunkLoaded(aheadX shr 4, aheadZ shr 4)) {
+                val aheadBlock = world.getBlockAt(aheadX, aheadY, aheadZ)
+                val aboveBlock = world.getBlockAt(aheadX, (aheadY + 1).coerceAtMost(world.maxHeight - 1), aheadZ)
+                if (aheadBlock.type.isSolid && aboveBlock.isPassable) 0.42 else entity.velocity.y
+            } else {
+                entity.velocity.y
+            }
         }
-        entity.velocity = Vector(dirX * speed, jumpY, dirZ * speed)
+        val effectiveSpeed = if (swimVelocityY != null) speed * 0.85 else speed
+        entity.velocity = Vector(dirX * effectiveSpeed, yVel, dirZ * effectiveSpeed)
     }
 
     fun provoke(attacker: LivingEntity?) {
@@ -467,6 +541,9 @@ class ActiveTravellerFight(
     // ========================================================================
 
     fun onDamaged(attacker: LivingEntity?) {
+        if (entity.fireTicks > 0) {
+            entity.fireTicks = 0
+        }
         provoke(attacker)
         world.playSound(entity.location, Sound.ENTITY_ENDERMAN_HURT, SoundCategory.HOSTILE, 1.8f, 0.65f)
 
@@ -845,7 +922,7 @@ class ActiveTravellerFight(
 
     private fun broadcastHeadRotationNearby(yaw: Float, pitch: Float) {
         val eLoc = entity.location
-        val viewers = world.players.filter { it.location.distanceSquared(eLoc) <= 4096.0 } // 64^2
+        val viewers = world.players.filter { it.location.distanceSquared(eLoc) <= 4096.0 }
         if (viewers.isNotEmpty()) {
             HerobrinePacketController.broadcastHeadRotation(entity.entityId, viewers, yaw, pitch)
         }

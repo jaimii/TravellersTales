@@ -103,7 +103,7 @@ class ActiveDreadnoughtFight(
         golem.isCustomNameVisible = true
         golem.isPlayerCreated = true
         golem.isPersistent = true
-        golem.removeWhenFarAway = false
+        golem.isPersistenceRequired = true
 
         golem.getAttribute(Attribute.MAX_HEALTH)?.baseValue = config.maxHealth
         golem.health = savedHealth.coerceIn(1.0, config.maxHealth)

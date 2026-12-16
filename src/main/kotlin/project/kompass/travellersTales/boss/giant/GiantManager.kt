@@ -1,6 +1,7 @@
 package project.kompass.travellersTales.boss.giant
 
 import org.bukkit.*
+import org.bukkit.advancement.Advancement
 import org.bukkit.configuration.file.YamlConfiguration
 import org.bukkit.entity.Entity
 import org.bukkit.entity.EntityType
@@ -17,10 +18,16 @@ import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.random.Random
 
 class GiantManager(private val plugin: TravellersTales) {
+
+    companion object {
+        private const val PLAYER_GROUP_RADIUS_SQ = 64.0 * 64.0
+        private const val MIN_DIST_FROM_GROUP_MEMBER_SQ = 20.0 * 20.0
+    }
 
     var config: GiantConfig = GiantConfig.load(plugin.config)
         private set
@@ -31,11 +38,14 @@ class GiantManager(private val plugin: TravellersTales) {
 
     private var trackedNightDay: Long = -1L
     private val spawnedPlayersTonight = HashSet<UUID>()
+    private val dragonKilledCache = HashSet<UUID>()
 
     private val dragonAdvancementKey = NamespacedKey.minecraft("end/kill_dragon")
+    private var cachedDragonAdvancement: Advancement? = null
 
     fun init() {
         purpurGiantAiActive = detectAndEnablePurpurGiantAi()
+        cachedDragonAdvancement = Bukkit.getAdvancement(dragonAdvancementKey)
 
         Bukkit.getScheduler().runTaskTimer(plugin, Runnable {
             if (!config.enabled) return@Runnable
@@ -98,16 +108,22 @@ class GiantManager(private val plugin: TravellersTales) {
     }
 
     fun hasKilledEnderDragon(player: Player): Boolean {
-        val adv = Bukkit.getAdvancement(dragonAdvancementKey)
-        val hasAdvancement = adv != null && player.getAdvancementProgress(adv).isDone
-        val hasStatistic = player.getStatistic(Statistic.KILL_ENTITY, EntityType.ENDER_DRAGON) > 0
-        return hasAdvancement || hasStatistic
+        val pid = player.uniqueId
+        if (pid in dragonKilledCache) return true
+
+        val adv = cachedDragonAdvancement ?: Bukkit.getAdvancement(dragonAdvancementKey).also { cachedDragonAdvancement = it }
+        val killed = (adv != null && player.getAdvancementProgress(adv).isDone) ||
+                player.getStatistic(Statistic.KILL_ENTITY, EntityType.ENDER_DRAGON) > 0
+        if (killed) {
+            dragonKilledCache.add(pid)
+        }
+        return killed
     }
 
-    fun isOnThreeDayCooldown(player: Player): Boolean {
+    fun isOnThreeDayCooldown(player: Player, nowMillis: Long = System.currentTimeMillis()): Boolean {
         val until = player.persistentDataContainer.get(MobKeys.GIANT_COOLDOWN_UNTIL, PersistentDataType.LONG)
             ?: return false
-        if (System.currentTimeMillis() >= until) {
+        if (nowMillis >= until) {
             player.persistentDataContainer.remove(MobKeys.GIANT_COOLDOWN_UNTIL)
             return false
         }
@@ -143,13 +159,33 @@ class GiantManager(private val plugin: TravellersTales) {
         fight.forceCleanup(killGiant = true)
     }
 
+    private fun hasActiveGiantNear(world: World, x: Double, z: Double): Boolean {
+        for (fight in activeFights.values) {
+            if (fight.world != world || fight.isDying) continue
+            val g = fight.giant
+            if (!g.isValid || g.health <= 0.0) continue
+            val gLoc = g.location
+            val dx = gLoc.x - x
+            val dz = gLoc.z - z
+            if ((dx * dx + dz * dz) <= PLAYER_GROUP_RADIUS_SQ) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun checkNightlyPerPlayerSpawns() {
+        val nowMillis = System.currentTimeMillis()
+        val safeHalf = config.safeZoneHalfSize
+        val preDragonInterval = config.preDragonIntervalDays
+
         for (world in Bukkit.getWorlds()) {
             if (world.environment != World.Environment.NORMAL) continue
+            val players = world.players
+            if (players.isEmpty()) continue
 
             val timeOfDay = world.time % 24000L
-            val isNight = timeOfDay in 13000L..23000L
-            if (!isNight) continue
+            if (timeOfDay !in 13000L..23000L) continue
 
             val currentDay = world.fullTime / 24000L
             if (currentDay != trackedNightDay) {
@@ -157,82 +193,148 @@ class GiantManager(private val plugin: TravellersTales) {
                 spawnedPlayersTonight.clear()
             }
 
-            for (player in world.players) {
+            // Pass 1: Collect eligible players with cheapest checks first
+            val eligible = mutableListOf<Player>()
+            for (player in players) {
                 if (player.isDead || (player.gameMode != GameMode.SURVIVAL && player.gameMode != GameMode.ADVENTURE)) continue
-                if (player.uniqueId in spawnedPlayersTonight) continue
+                val pid = player.uniqueId
+                if (pid in spawnedPlayersTonight) continue
 
-                if (abs(player.location.x) <= config.safeZoneHalfSize && abs(player.location.z) <= config.safeZoneHalfSize) {
-                    continue
-                }
+                val pLoc = player.location
+                val px = pLoc.x
+                val py = pLoc.blockY
+                val pz = pLoc.z
 
-                if (!BiomeValidator.isValidGiantBiome(player.location)) {
-                    continue
-                }
-
-                if (plugin.travellerManager.isDeferredByRecentBoss(player)) {
-                    continue
-                }
-                if (plugin.travellerManager.isPlayerEngagedOrDue(player)) {
-                    continue
-                }
+                if (py > BiomeValidator.MAX_GIANT_ALTITUDE_Y) continue
+                if (abs(px) <= safeHalf && abs(pz) <= safeHalf) continue
 
                 val killedDragon = hasKilledEnderDragon(player)
                 if (!killedDragon) {
-                    if (currentDay % config.preDragonIntervalDays != 0L) {
-                        continue
-                    }
+                    if (currentDay % preDragonInterval != 0L) continue
                 } else {
-                    if (isOnThreeDayCooldown(player)) {
-                        continue
+                    if (isOnThreeDayCooldown(player, nowMillis)) continue
+                }
+
+                if (plugin.travellerManager.isDeferredByRecentBoss(player, currentDay)) continue
+                if (plugin.travellerManager.isPlayerEngagedOrDue(player)) continue
+
+                // If an active Giant is already nearby, share that Giant instead of spawning a second one
+                if (hasActiveGiantNear(world, px, pz)) {
+                    spawnedPlayersTonight.add(pid)
+                    applyThreeDayCooldown(player)
+                    continue
+                }
+
+                val highestY = world.getHighestBlockYAt(pLoc.blockX, pLoc.blockZ)
+                if (py < highestY - 4) continue
+                if (!BiomeValidator.isValidGiantBiome(world, pLoc.blockX, py, pLoc.blockZ)) continue
+
+                eligible.add(player)
+            }
+
+            if (eligible.isEmpty()) continue
+
+            // Pass 2: Group nearby eligible players (<= 64 blocks) into 1 Giant per cluster,
+            // while allowing multiple Giants across separate players/clusters
+            for (anchorPlayer in eligible) {
+                if (anchorPlayer.uniqueId in spawnedPlayersTonight) continue
+
+                val anchorLoc = anchorPlayer.location
+                val cluster = mutableListOf(anchorPlayer)
+                for (other in eligible) {
+                    if (other === anchorPlayer || other.uniqueId in spawnedPlayersTonight) continue
+                    if (other.location.distanceSquared(anchorLoc) <= PLAYER_GROUP_RADIUS_SQ) {
+                        cluster.add(other)
                     }
                 }
 
-                val highestY = world.getHighestBlockYAt(player.location)
-                if (player.location.blockY < highestY - 4) continue
+                val searchCenter = if (cluster.size == 1) {
+                    anchorLoc
+                } else {
+                    var sumX = 0.0
+                    var sumY = 0.0
+                    var sumZ = 0.0
+                    for (member in cluster) {
+                        val mLoc = member.location
+                        sumX += mLoc.x
+                        sumY += mLoc.y
+                        sumZ += mLoc.z
+                    }
+                    val invSize = 1.0 / cluster.size
+                    Location(world, sumX * invSize, sumY * invSize, sumZ * invSize)
+                }
 
-                val spawnLoc = findSmartGiantSpawnLocation(player.location) ?: continue
-                spawnedPlayersTonight.add(player.uniqueId)
-                applyThreeDayCooldown(player)
-                spawnGiant(spawnLoc, player.uniqueId)
+                val spawnLoc = findSmartGiantSpawnLocation(searchCenter, cluster) ?: continue
+
+                // Mark every player in the cluster (and any other eligible player within 64 blocks of the spawn)
+                for (member in cluster) {
+                    spawnedPlayersTonight.add(member.uniqueId)
+                    applyThreeDayCooldown(member)
+                }
+                for (other in eligible) {
+                    if (other.uniqueId !in spawnedPlayersTonight &&
+                        other.location.distanceSquared(spawnLoc) <= PLAYER_GROUP_RADIUS_SQ
+                    ) {
+                        spawnedPlayersTonight.add(other.uniqueId)
+                        applyThreeDayCooldown(other)
+                    }
+                }
+
+                spawnGiant(spawnLoc, anchorPlayer.uniqueId)
             }
         }
     }
 
-    fun findSmartGiantSpawnLocation(playerLoc: Location): Location? {
-        val world = playerLoc.world ?: return null
+    fun findSmartGiantSpawnLocation(playerLoc: Location): Location? =
+        findSmartGiantSpawnLocation(playerLoc, emptyList())
+
+    private fun findSmartGiantSpawnLocation(centerLoc: Location, groupMembers: List<Player>): Location? {
+        val world = centerLoc.world ?: return null
         val minY = world.minHeight + 1
         val maxY = world.maxHeight - 13
+        val safeHalf = config.safeZoneHalfSize
 
-        repeat(24) {
+        repeat(12) {
             val angle = Random.nextDouble(0.0, 2.0 * PI)
             val dist = Random.nextDouble(32.0, 48.0)
-            val x = (playerLoc.x + cos(angle) * dist).toInt()
-            val z = (playerLoc.z + sin(angle) * dist).toInt()
+            val x = (centerLoc.x + cos(angle) * dist).toInt()
+            val z = (centerLoc.z + sin(angle) * dist).toInt()
 
-            if (abs(x) <= config.safeZoneHalfSize && abs(z) <= config.safeZoneHalfSize) {
-                return@repeat
+            if (abs(x) <= safeHalf && abs(z) <= safeHalf) return@repeat
+
+            // Prevent spawning directly on top of another member of a close player group
+            if (groupMembers.size > 1) {
+                var tooClose = false
+                for (member in groupMembers) {
+                    val mLoc = member.location
+                    val dx = x - mLoc.x
+                    val dz = z - mLoc.z
+                    if ((dx * dx + dz * dz) < MIN_DIST_FROM_GROUP_MEMBER_SQ) {
+                        tooClose = true
+                        break
+                    }
+                }
+                if (tooClose) return@repeat
             }
 
-            // Ensure the entire 7x7 Giant footprint sits in already-loaded chunks
-            if (!areGiantChunksLoaded(world, x, z)) {
-                return@repeat
-            }
+            if (!areGiantChunksLoaded(world, x, z)) return@repeat
 
             val highestY = world.getHighestBlockYAt(x, z)
             val y = (highestY + 1).coerceIn(minY, maxY)
-            val candidate = Location(world, x + 0.5, y.toDouble(), z + 0.5)
-
-            if (!BiomeValidator.isValidGiantBiome(candidate)) {
-                return@repeat
-            }
+            if (y > BiomeValidator.MAX_GIANT_ALTITUDE_Y) return@repeat
 
             val spawnBlock = world.getBlockAt(x, y, z)
-            val isOutside = spawnBlock.lightFromSky >= 10 && y >= highestY
-            val isDark = spawnBlock.lightFromBlocks <= 7
+            if (spawnBlock.lightFromBlocks > 7 || spawnBlock.lightFromSky < 10) return@repeat
 
-            if (isOutside && isDark && hasGiantClearance(world, x, y, z)) {
-                val dir = playerLoc.toVector().subtract(candidate.toVector()).setY(0.0)
-                if (dir.lengthSquared() > 1e-4) candidate.setDirection(dir)
+            if (!BiomeValidator.isValidGiantBiome(world, x, y, z)) return@repeat
+
+            if (hasGiantClearance(world, x, y, z)) {
+                val candidate = Location(world, x + 0.5, y.toDouble(), z + 0.5)
+                val dx = centerLoc.x - candidate.x
+                val dz = centerLoc.z - candidate.z
+                if (dx * dx + dz * dz > 1e-4) {
+                    candidate.setDirection(org.bukkit.util.Vector(dx, 0.0, dz))
+                }
                 return candidate
             }
         }
@@ -252,6 +354,11 @@ class GiantManager(private val plugin: TravellersTales) {
         return true
     }
 
+    /**
+     * Heightmap-accelerated 7x13x7 clearance check:
+     * Skips any column where the O(1) chunk heightmap sits below [cy], turning ~637 block
+     * lookups on open terrain into ~5 solid-ground checks + 49 heightmap reads.
+     */
     private fun hasGiantClearance(world: World, cx: Int, cy: Int, cz: Int): Boolean {
         val baseBlock = world.getBlockAt(cx, cy - 1, cz)
         if (!baseBlock.type.isSolid || baseBlock.isLiquid) return false
@@ -262,26 +369,25 @@ class GiantManager(private val plugin: TravellersTales) {
             world.getBlockAt(cx - 3, cy - 1, cz + 3),
             world.getBlockAt(cx + 3, cy - 1, cz + 3)
         )
-        if (groundCorners.any { !it.type.isSolid || it.isLiquid }) return false
-
-        val perimeterCorners = arrayOf(
-            world.getBlockAt(cx - 3, cy, cz - 3), world.getBlockAt(cx + 3, cy, cz - 3),
-            world.getBlockAt(cx - 3, cy, cz + 3), world.getBlockAt(cx + 3, cy, cz + 3),
-            world.getBlockAt(cx - 3, cy + 12, cz - 3), world.getBlockAt(cx + 3, cy + 12, cz - 3),
-            world.getBlockAt(cx - 3, cy + 12, cz + 3), world.getBlockAt(cx + 3, cy + 12, cz + 3)
-        )
-        if (perimeterCorners.any { it.isLiquid || (it.type.isSolid && !Tag.LEAVES.isTagged(it.type)) }) {
-            return false
+        for (gc in groundCorners) {
+            if (!gc.type.isSolid || gc.isLiquid) return false
         }
 
+        val maxCheckY = cy + 12
         for (x in -3..3) {
             val bx = cx + x
             for (z in -3..3) {
                 val bz = cz + z
-                for (y in 0..12) {
-                    val b = world.getBlockAt(bx, cy + y, bz)
+                val colTopY = world.getHighestBlockYAt(bx, bz)
+                // Everything above colTopY is guaranteed air — skip entire column!
+                if (colTopY < cy) continue
+
+                val upperY = min(maxCheckY, colTopY)
+                for (by in cy..upperY) {
+                    val b = world.getBlockAt(bx, by, bz)
                     if (b.isLiquid) return false
-                    if (b.type.isSolid && !Tag.LEAVES.isTagged(b.type)) {
+                    val mat = b.type
+                    if (mat.isSolid && !Tag.LEAVES.isTagged(mat)) {
                         return false
                     }
                 }

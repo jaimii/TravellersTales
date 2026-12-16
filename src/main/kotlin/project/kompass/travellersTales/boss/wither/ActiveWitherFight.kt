@@ -121,7 +121,7 @@ class ActiveWitherFight(
         wither.persistentDataContainer.set(MobKeys.MOB_ID, PersistentDataType.STRING, "the_wither")
         wither.customName("<bold><dark_purple>The Wither</dark_purple></bold>".mm())
         wither.isPersistent = true
-        wither.removeWhenFarAway = false
+        wither.isPersistenceRequired = true
         wither.invulnerableTicks = 220
 
         wither.getAttribute(Attribute.MAX_HEALTH)?.baseValue = config.maxHealth

@@ -156,7 +156,7 @@ class ActiveCubeBossFight(
             cube.customName(nameMiniMessage.mm())
             cube.isCustomNameVisible = true
             cube.isPersistent = true
-            cube.removeWhenFarAway = false
+            cube.isPersistenceRequired = true
 
             // Set health & combat stats AFTER setting size (since setSize resets vanilla Slime attributes)
             cube.getAttribute(Attribute.MAX_HEALTH)?.baseValue = maxHealth

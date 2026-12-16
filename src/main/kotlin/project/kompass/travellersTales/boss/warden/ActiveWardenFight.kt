@@ -152,7 +152,7 @@ class ActiveWardenFight(
         warden.isCustomNameVisible = false
 
         warden.isPersistent = false
-        warden.removeWhenFarAway = true
+        warden.isPersistenceRequired = false
 
         warden.getAttribute(Attribute.MAX_HEALTH)?.baseValue = config.maxHealth
         warden.health = config.maxHealth

@@ -6,6 +6,7 @@ import org.bukkit.Particle
 import org.bukkit.Sound
 import org.bukkit.entity.AbstractArrow
 import org.bukkit.entity.Entity
+import org.bukkit.entity.IronGolem
 import org.bukkit.entity.LivingEntity
 import org.bukkit.entity.Mannequin
 import org.bukkit.entity.Player
@@ -20,6 +21,7 @@ import org.bukkit.event.entity.EntityDeathEvent
 import org.bukkit.event.entity.EntityExplodeEvent
 import org.bukkit.event.entity.PlayerDeathEvent
 import org.bukkit.event.entity.ProjectileHitEvent
+import org.bukkit.event.player.PlayerBedEnterEvent
 import org.bukkit.event.player.PlayerInteractEvent
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.event.player.PlayerMoveEvent
@@ -59,6 +61,13 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    fun onPlayerBedEnter(event: PlayerBedEnterEvent) {
+        if (event.bedEnterResult == PlayerBedEnterEvent.BedEnterResult.OK) {
+            manager.resetTimerOnSleep(event.player)
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onPlayerMove(event: PlayerMoveEvent) {
         if (event.hasChangedBlock()) {
             manager.recordPlayerActivity(event.player)
@@ -75,16 +84,35 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
         manager.recordPlayerActivity(event.player)
     }
 
+    /**
+     * Blocks ALL environmental damage (fire, lava, drowning, fall, suffocation, explosions, etc.)
+     * and ALL other mob damage. Only a Player or Iron Golem (including Dreadnought Golem) can
+     * hurt and activate The Traveller.
+     */
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
-    fun onTravellerEnvironmentDamage(event: EntityDamageEvent) {
+    fun onTravellerDamageFilter(event: EntityDamageEvent) {
         if (manager.activeFights.isEmpty()) return
-        if (event.cause != EntityDamageEvent.DamageCause.FALL &&
-            event.cause != EntityDamageEvent.DamageCause.WITHER
-        ) {
+        val fight = manager.getFight(event.entity) ?: return
+
+        if (event.cause == EntityDamageEvent.DamageCause.KILL) {
             return
         }
-        if (manager.getFight(event.entity) != null) {
+
+        val causingEntity: Entity? = when (event) {
+            is EntityDamageByEntityEvent -> {
+                when (val raw = event.damager) {
+                    is Projectile -> (raw.shooter as? Entity) ?: raw
+                    else -> raw
+                }
+            }
+            else -> event.damageSource.causingEntity
+        }
+
+        if (causingEntity == fight.entity || (causingEntity !is Player && causingEntity !is IronGolem)) {
             event.isCancelled = true
+            if (fight.entity.fireTicks > 0) {
+                fight.entity.fireTicks = 0
+            }
         }
     }
 
@@ -92,22 +120,20 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
     fun onTravellerCombat(event: EntityDamageByEntityEvent) {
         if (manager.activeFights.isEmpty()) return
 
-        // Case 1: The Traveller takes damage -> Provokes him immediately
+        // Case 1: The Traveller takes damage from a Player or Iron Golem -> Activates immediately
         val damagedFight = manager.getFight(event.entity)
         if (damagedFight != null) {
             val rawDamager = event.damager
-
-            if (rawDamager == damagedFight.entity ||
-                (rawDamager is Projectile && rawDamager.shooter == damagedFight.entity)
-            ) {
-                event.isCancelled = true
-                return
-            }
 
             val attacker: LivingEntity? = when (rawDamager) {
                 is LivingEntity -> rawDamager
                 is Projectile -> rawDamager.shooter as? LivingEntity
                 else -> null
+            }
+
+            if (attacker == null || attacker == damagedFight.entity || (attacker !is Player && attacker !is IronGolem)) {
+                event.isCancelled = true
+                return
             }
 
             if (rawDamager is AbstractArrow) {
@@ -126,7 +152,7 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
                 event.damage *= (1.0 - damagedFight.config.arrowDamageReduction)
             }
 
-            if (attacker != null && isAxeAttack(attacker) && isFrontalHit(damagedFight.entity, attacker)) {
+            if (isAxeAttack(attacker) && isFrontalHit(damagedFight.entity, attacker)) {
                 if (damagedFight.isShieldActive()) {
                     damagedFight.disableShield(damagedFight.config.shieldDisableTicks)
                     damagedFight.world.playSound(damagedFight.entity.location, Sound.ITEM_SHIELD_BREAK, 1.5f, 0.8f)
