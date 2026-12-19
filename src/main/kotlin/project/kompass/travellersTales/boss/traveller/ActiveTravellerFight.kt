@@ -26,11 +26,16 @@ import project.kompass.travellersTales.TravellersTales
 import project.kompass.travellersTales.boss.herobrine.HerobrinePacketController
 import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.mm
+import java.util.ArrayDeque
+import java.util.PriorityQueue
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
@@ -57,8 +62,19 @@ class ActiveTravellerFight(
     private var cachedFallbackPlayer: Player? = null
     private var targetScanCooldownTicks: Int = 0
     private var meleeCooldownTicks: Int = 0
+    private var jumpCooldownTicks: Int = 0
     private var lastSentHeadYaw: Float = Float.NaN
     private var lastSentHeadPitch: Float = Float.NaN
+
+    // Custom 3D A* Pathfinder State for Mannequin
+    private val waypoints = ArrayDeque<Location>()
+    private var pathRecalcCooldownTicks: Int = 0
+    private var lastPathGoalX: Int = Int.MIN_VALUE
+    private var lastPathGoalY: Int = Int.MIN_VALUE
+    private var lastPathGoalZ: Int = Int.MIN_VALUE
+    private var lastPosX: Double = Double.NaN
+    private var lastPosZ: Double = Double.NaN
+    private var stuckTicks: Int = 0
 
     // Cached DamageSources (rebuilt only on entity rebind)
     private var meleeDamageSource: DamageSource = buildDamageSource(DamageType.MOB_ATTACK)
@@ -156,10 +172,10 @@ class ActiveTravellerFight(
         entity.getAttribute(Attribute.ATTACK_DAMAGE)?.baseValue = 12.0
         entity.getAttribute(Attribute.FOLLOW_RANGE)?.baseValue = config.followRange // 64.0
         entity.getAttribute(Attribute.KNOCKBACK_RESISTANCE)?.baseValue = 0.6
+        entity.getAttribute(Attribute.STEP_HEIGHT)?.baseValue = 0.6
         entity.getAttribute(Attribute.SAFE_FALL_DISTANCE)?.baseValue = 100.0
         entity.getAttribute(Attribute.FALL_DAMAGE_MULTIPLIER)?.baseValue = 0.0
 
-        // Permanent fire immunity
         entity.addPotionEffect(
             PotionEffect(PotionEffectType.FIRE_RESISTANCE, PotionEffect.INFINITE_DURATION, 0, true, false, false)
         )
@@ -212,13 +228,14 @@ class ActiveTravellerFight(
     }
 
     private fun scheduleCoreLoops() {
-        // 1-Tick Loop: Fire suppression, Water buoyancy/swimming, Stalking, or Combat Pursuit & Melee
+        // 1-Tick Loop: Fire suppression, Water buoyancy/swimming, Pathfinding, Jumping & Melee
         runTimer(1L, 1L) {
             if (isCleanedUp || !entity.isValid || entity.health <= 0.0) return@runTimer
             if (meleeCooldownTicks > 0) meleeCooldownTicks--
             if (targetScanCooldownTicks > 0) targetScanCooldownTicks--
+            if (jumpCooldownTicks > 0) jumpCooldownTicks--
+            if (pathRecalcCooldownTicks > 0) pathRecalcCooldownTicks--
 
-            // Extinguish fire immediately so he never visually burns
             if (entity.fireTicks > 0) {
                 entity.fireTicks = 0
             }
@@ -232,14 +249,14 @@ class ActiveTravellerFight(
                 val player = resolveHuntedPlayer() ?: resolveNearestSurvivalPlayerCached()
                 if (player != null) {
                     faceTarget(player.eyeLocation)
-                    tickStalkingMovement(player, swimVelocityY)
+                    tickStalkingMovement(player, mLoc, swimVelocityY)
                 } else if (swimVelocityY != null) {
                     entity.velocity = Vector(0.0, swimVelocityY, 0.0)
                 }
             } else {
                 val target = resolveCombatTarget()
                 if (target != null) {
-                    tickCombatPursuitAndMelee(target, swimVelocityY)
+                    tickCombatPursuitAndMelee(target, mLoc, swimVelocityY)
                 } else if (swimVelocityY != null) {
                     entity.velocity = Vector(0.0, swimVelocityY, 0.0)
                 }
@@ -302,7 +319,7 @@ class ActiveTravellerFight(
     }
 
     // ========================================================================
-    // WATER SWIMMING, STALKING & ACTIVE COMBAT PURSUIT (ZERO-ALLOCATION MATH)
+    // WATER SWIMMING, 3D A* PATHFINDING & JUMP-CAPABLE MOVEMENT
     // ========================================================================
 
     private fun isWaterBlock(x: Int, y: Int, z: Int): Boolean {
@@ -312,10 +329,6 @@ class ActiveTravellerFight(
         return type == Material.WATER || type == Material.BUBBLE_COLUMN
     }
 
-    /**
-     * Returns an upward swim velocity when The Traveller is in water so he always rises
-     * to and stays afloat on the surface; returns null when on dry land.
-     */
     private fun computeWaterSwimY(mLoc: Location): Double? {
         val bx = mLoc.blockX
         val by = mLoc.blockY
@@ -328,18 +341,27 @@ class ActiveTravellerFight(
             entity.remainingAir = entity.maximumAir
         }
 
-        val chestInWater = isWaterBlock(bx, (mLoc.y + 0.9).toInt(), bz)
-        val eyeInWater = isWaterBlock(bx, (mLoc.y + 1.5).toInt(), bz)
+        val chestInWater = isWaterBlock(bx, floor(mLoc.y + 0.9).toInt(), bz)
+        val eyeInWater = isWaterBlock(bx, floor(mLoc.y + 1.5).toInt(), bz)
 
         return when {
-            eyeInWater -> 0.24   // Submerged: actively swim strongly upward
-            chestInWater -> 0.14 // Neck/chest in water: rise smoothly to surface
-            else -> 0.05         // Floating right at the surface
+            eyeInWater -> 0.24
+            chestInWater -> 0.14
+            else -> 0.05
         }
     }
 
-    private fun tickStalkingMovement(player: Player, swimVelocityY: Double?) {
-        val mLoc = entity.location
+    private fun isGroundedAt(loc: Location): Boolean {
+        if (entity.isOnGround) return true
+        val bx = floor(loc.x).toInt()
+        val by = floor(loc.y - 0.15).toInt()
+        val bz = floor(loc.z).toInt()
+        if (!world.isChunkLoaded(bx shr 4, bz shr 4)) return false
+        if (by < world.minHeight || by >= world.maxHeight) return false
+        return !world.getBlockAt(bx, by, bz).isPassable
+    }
+
+    private fun tickStalkingMovement(player: Player, mLoc: Location, swimVelocityY: Double?) {
         val pLoc = player.location
         val dx = pLoc.x - mLoc.x
         val dz = pLoc.z - mLoc.z
@@ -353,35 +375,46 @@ class ActiveTravellerFight(
 
         when {
             distSq < 121.0 -> { // Closer than 11 blocks -> back away eerily
+                waypoints.clear()
                 val invDist = -1.0 / sqrt(distSq)
-                applyHorizontalStep(mLoc, dx * invDist, dz * invDist, 0.22, swimVelocityY)
+                stepWithJumpCheck(mLoc, dx * invDist, dz * invDist, 0.22, forceJump = false, swimVelocityY = swimVelocityY)
             }
-            distSq > 324.0 -> { // Further than 18 blocks -> creep closer
-                val invDist = 1.0 / sqrt(distSq)
-                applyHorizontalStep(mLoc, dx * invDist, dz * invDist, 0.26, swimVelocityY)
+            distSq > 324.0 -> { // Further than 18 blocks -> pathfind closer
+                navigateToward(mLoc, pLoc, 0.26, swimVelocityY, allowTeleportRescue = false, targetEntity = player)
             }
             else -> {
+                waypoints.clear()
+                stuckTicks = 0
                 val curY = swimVelocityY ?: entity.velocity.y.coerceAtMost(0.0)
                 entity.velocity = Vector(0.0, curY, 0.0)
             }
         }
     }
 
-    private fun tickCombatPursuitAndMelee(target: LivingEntity, swimVelocityY: Double?) {
+    private fun tickCombatPursuitAndMelee(target: LivingEntity, mLoc: Location, swimVelocityY: Double?) {
         currentCombatTarget = target
         faceTarget(target.eyeLocation)
 
-        val mLoc = entity.location
         val tLoc = target.location
         val dx = tLoc.x - mLoc.x
         val dz = tLoc.z - mLoc.z
         val distSq = dx * dx + dz * dz
 
         if (distSq > 5.5) {
-            val invDist = 1.0 / sqrt(distSq)
-            applyHorizontalStep(mLoc, dx * invDist, dz * invDist, config.movementSpeed.coerceAtLeast(0.28), swimVelocityY)
-        } else if (swimVelocityY != null) {
-            entity.velocity = Vector(0.0, swimVelocityY, 0.0)
+            navigateToward(
+                mLoc,
+                tLoc,
+                config.movementSpeed.coerceAtLeast(0.28),
+                swimVelocityY,
+                allowTeleportRescue = true,
+                targetEntity = target
+            )
+        } else {
+            waypoints.clear()
+            stuckTicks = 0
+            if (swimVelocityY != null) {
+                entity.velocity = Vector(0.0, swimVelocityY, 0.0)
+            }
         }
 
         if (distSq <= 9.0 && abs(tLoc.y - mLoc.y) <= 2.5 && meleeCooldownTicks <= 0) {
@@ -392,29 +425,332 @@ class ActiveTravellerFight(
         }
     }
 
-    private fun applyHorizontalStep(
+    /**
+     * Hybrid direct-steering + bounded 3D A* pathfinder for Mannequin:
+     * - Walks/jumps directly when unobstructed.
+     * - Switches to 3D A* waypoints around walls, trees, cliffs, and doorways whenever blocked.
+     * - Falls back to Gilded Rift Teleport if completely walled off during combat.
+     */
+    private fun navigateToward(
+        mLoc: Location,
+        goalLoc: Location,
+        speed: Double,
+        swimVelocityY: Double?,
+        allowTeleportRescue: Boolean,
+        targetEntity: LivingEntity
+    ) {
+        // Track whether the entity is actually making horizontal progress
+        if (!lastPosX.isNaN()) {
+            val movedSq = (mLoc.x - lastPosX) * (mLoc.x - lastPosX) + (mLoc.z - lastPosZ) * (mLoc.z - lastPosZ)
+            if (movedSq < 0.0025) {
+                stuckTicks++
+            } else {
+                stuckTicks = 0
+            }
+        }
+        lastPosX = mLoc.x
+        lastPosZ = mLoc.z
+
+        // If completely stuck/walled off for 5 seconds in combat, blink to the target if off cooldown
+        if (allowTeleportRescue && stuckTicks >= 100 && !isTeleporting) {
+            val now = System.currentTimeMillis()
+            if ((now - lastTeleportMillis) >= config.teleportCooldownMillis) {
+                stuckTicks = 0
+                waypoints.clear()
+                lastTeleportMillis = now
+                triggerTravellerTeleport(targetEntity)
+                return
+            }
+        }
+
+        val goalBx = goalLoc.blockX
+        val goalBy = goalLoc.blockY
+        val goalBz = goalLoc.blockZ
+        val goalMoved = abs(goalBx - lastPathGoalX) + abs(goalBy - lastPathGoalY) + abs(goalBz - lastPathGoalZ) >= 3
+
+        val directDx = goalLoc.x - mLoc.x
+        val directDz = goalLoc.z - mLoc.z
+        val directDistSq = directDx * directDx + directDz * directDz
+        if (directDistSq < 1e-4) return
+
+        val invDirect = 1.0 / sqrt(directDistSq)
+        val unitDirectX = directDx * invDirect
+        val unitDirectZ = directDz * invDirect
+
+        // Check if we need A* pathfinding (walled off, high ledge > 1 block, stuck, or following an active path)
+        val directBlocked = isTallObstacleAhead(mLoc, unitDirectX, unitDirectZ)
+        val needsPath = directBlocked || stuckTicks >= 6 || waypoints.isNotEmpty()
+
+        if (needsPath && (waypoints.isEmpty() || (pathRecalcCooldownTicks <= 0 && (goalMoved || stuckTicks >= 8)))) {
+            pathRecalcCooldownTicks = 15
+            lastPathGoalX = goalBx
+            lastPathGoalY = goalBy
+            lastPathGoalZ = goalBz
+            recomputeBlockPath(mLoc, goalLoc)
+        }
+
+        // Advance past reached waypoints
+        while (waypoints.isNotEmpty()) {
+            val wp = waypoints.peekFirst()
+            val wdx = wp.x - mLoc.x
+            val wdz = wp.z - mLoc.z
+            if ((wdx * wdx + wdz * wdz) <= 0.72 && abs(wp.y - mLoc.y) <= 1.5) {
+                waypoints.pollFirst()
+            } else {
+                break
+            }
+        }
+
+        val nextWaypoint = waypoints.peekFirst()
+        if (nextWaypoint != null) {
+            val wdx = nextWaypoint.x - mLoc.x
+            val wdz = nextWaypoint.z - mLoc.z
+            val wDistSq = wdx * wdx + wdz * wdz
+            if (wDistSq > 1e-4) {
+                val invW = 1.0 / sqrt(wDistSq)
+                val shouldJump = nextWaypoint.y > mLoc.y + 0.35
+                stepWithJumpCheck(mLoc, wdx * invW, wdz * invW, speed, forceJump = shouldJump, swimVelocityY = swimVelocityY)
+                return
+            }
+        }
+
+        // Unobstructed direct chase with automatic 1-block jump check
+        val shouldJumpDirect = goalLoc.y > mLoc.y + 0.5 && directDistSq <= 16.0
+        stepWithJumpCheck(mLoc, unitDirectX, unitDirectZ, speed, forceJump = shouldJumpDirect, swimVelocityY = swimVelocityY)
+    }
+
+    private fun stepWithJumpCheck(
         currentLoc: Location,
         dirX: Double,
         dirZ: Double,
         speed: Double,
+        forceJump: Boolean,
         swimVelocityY: Double?
     ) {
         val yVel = if (swimVelocityY != null) {
             swimVelocityY
         } else {
-            val aheadX = (currentLoc.x + dirX).toInt()
-            val aheadY = currentLoc.blockY
-            val aheadZ = (currentLoc.z + dirZ).toInt()
-            if (entity.isOnGround && world.isChunkLoaded(aheadX shr 4, aheadZ shr 4)) {
-                val aheadBlock = world.getBlockAt(aheadX, aheadY, aheadZ)
-                val aboveBlock = world.getBlockAt(aheadX, (aheadY + 1).coerceAtMost(world.maxHeight - 1), aheadZ)
-                if (aheadBlock.type.isSolid && aboveBlock.isPassable) 0.42 else entity.velocity.y
+            val grounded = isGroundedAt(currentLoc)
+            val obstacleJump = grounded && canJumpOverBlockAhead(currentLoc, dirX, dirZ)
+            if (grounded && jumpCooldownTicks <= 0 && (forceJump || obstacleJump)) {
+                jumpCooldownTicks = 8
+                0.50 // Crisp full-block jump clearance for Mannequin
             } else {
                 entity.velocity.y
             }
         }
+
         val effectiveSpeed = if (swimVelocityY != null) speed * 0.85 else speed
         entity.velocity = Vector(dirX * effectiveSpeed, yVel, dirZ * effectiveSpeed)
+    }
+
+    /**
+     * Checks both 0.55 and 1.05 blocks ahead using proper floor() coordinates so negative
+     * X/Z coordinates never misalign, detecting any 1-block-tall steppable obstacle.
+     */
+    private fun canJumpOverBlockAhead(loc: Location, dirX: Double, dirZ: Double): Boolean {
+        val baseY = floor(loc.y).toInt()
+        val maxY = world.maxHeight - 2
+        if (baseY < world.minHeight || baseY >= maxY) return false
+
+        for (probeDist in doubleArrayOf(0.55, 1.05)) {
+            val bx = floor(loc.x + dirX * probeDist).toInt()
+            val bz = floor(loc.z + dirZ * probeDist).toInt()
+            if (bx == loc.blockX && bz == loc.blockZ) continue
+            if (!world.isChunkLoaded(bx shr 4, bz shr 4)) continue
+
+            val feetBlock = world.getBlockAt(bx, baseY, bz)
+            if (!feetBlock.isPassable && !feetBlock.isLiquid) {
+                val above1 = world.getBlockAt(bx, baseY + 1, bz)
+                val above2 = world.getBlockAt(bx, baseY + 2, bz)
+                if (above1.isPassable && above2.isPassable) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Returns true if there is a 2+ block high wall/tree directly blocking the line ahead.
+     */
+    private fun isTallObstacleAhead(loc: Location, dirX: Double, dirZ: Double): Boolean {
+        val baseY = floor(loc.y).toInt()
+        val maxY = world.maxHeight - 2
+        if (baseY < world.minHeight || baseY >= maxY) return false
+
+        for (probeDist in doubleArrayOf(0.7, 1.35)) {
+            val bx = floor(loc.x + dirX * probeDist).toInt()
+            val bz = floor(loc.z + dirZ * probeDist).toInt()
+            if (bx == loc.blockX && bz == loc.blockZ) continue
+            if (!world.isChunkLoaded(bx shr 4, bz shr 4)) return true
+
+            val b0 = world.getBlockAt(bx, baseY, bz)
+            val b1 = world.getBlockAt(bx, baseY + 1, bz)
+            val b2 = world.getBlockAt(bx, baseY + 2, bz)
+            if (!b1.isPassable && !b1.isLiquid) return true
+            if (!b0.isPassable && !b0.isLiquid && !b2.isPassable) return true
+        }
+        return false
+    }
+
+    private fun packPos(x: Int, y: Int, z: Int): Long =
+        ((x.toLong() and 0x3FFFFFFL) shl 38) or ((z.toLong() and 0x3FFFFFFL) shl 12) or (y.toLong() and 0xFFFL)
+
+    private fun unpackX(packed: Long): Int = (packed shr 38).toInt()
+    private fun unpackZ(packed: Long): Int = ((packed shl 26) shr 38).toInt()
+    private fun unpackY(packed: Long): Int = ((packed shl 52) shr 52).toInt()
+
+    private class PathNode(val key: Long, val fScore: Double) : Comparable<PathNode> {
+        override fun compareTo(other: PathNode): Int = fScore.compareTo(other.fScore)
+    }
+
+    /**
+     * Lightweight bit-packed 3D terrain A* pathfinder (bounded to 220 node expansions, chunk-safe).
+     * Routes around walls, trees, cliffs, fences, and across water surfaces.
+     */
+    private fun recomputeBlockPath(startLoc: Location, goalLoc: Location) {
+        waypoints.clear()
+
+        val sx = floor(startLoc.x).toInt()
+        val sy = floor(startLoc.y).toInt()
+        val sz = floor(startLoc.z).toInt()
+        val gx = floor(goalLoc.x).toInt()
+        val gy = floor(goalLoc.y).toInt()
+        val gz = floor(goalLoc.z).toInt()
+
+        val startKey = packPos(sx, sy, sz)
+        val openSet = PriorityQueue<PathNode>()
+        val closedSet = HashSet<Long>(256)
+        val gScore = HashMap<Long, Double>(256)
+        val cameFrom = HashMap<Long, Long>(256)
+
+        fun heuristic(x: Int, y: Int, z: Int): Double {
+            val dx = abs(gx - x)
+            val dz = abs(gz - z)
+            val dy = abs(gy - y)
+            return max(dx, dz) + 0.414 * min(dx, dz) + dy * 0.6
+        }
+
+        val startH = heuristic(sx, sy, sz)
+        gScore[startKey] = 0.0
+        openSet.add(PathNode(startKey, startH))
+
+        var bestKey = startKey
+        var bestH = startH
+        var expansions = 0
+        val maxExpansions = 220
+
+        val neighbors = arrayOf(
+            intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1),
+            intArrayOf(1, 1), intArrayOf(1, -1), intArrayOf(-1, 1), intArrayOf(-1, -1)
+        )
+
+        while (openSet.isNotEmpty() && expansions < maxExpansions) {
+            val current = openSet.poll()
+            val curKey = current.key
+            if (!closedSet.add(curKey)) continue
+            expansions++
+
+            val cx = unpackX(curKey)
+            val cy = unpackY(curKey)
+            val cz = unpackZ(curKey)
+
+            val curH = heuristic(cx, cy, cz)
+            if (curH < bestH) {
+                bestH = curH
+                bestKey = curKey
+            }
+            if (abs(cx - gx) <= 1 && abs(cz - gz) <= 1 && abs(cy - gy) <= 2) {
+                bestKey = curKey
+                break
+            }
+
+            val curG = gScore[curKey] ?: continue
+
+            for (offset in neighbors) {
+                val dx = offset[0]
+                val dz = offset[1]
+                val nx = cx + dx
+                val nz = cz + dz
+
+                // Prevent clipping diagonally through solid corners
+                if (dx != 0 && dz != 0) {
+                    if (!isColumnPassableAt(cx + dx, cy, cz) || !isColumnPassableAt(cx, cy, cz + dz)) {
+                        continue
+                    }
+                }
+
+                val ny = findStepY(nx, cy, nz) ?: continue
+                if (ny > cy) {
+                    // Ensure headroom above current position to jump up onto higher block
+                    if (!world.isChunkLoaded(cx shr 4, cz shr 4)) continue
+                    val headRoomY = (cy + 2).coerceAtMost(world.maxHeight - 1)
+                    if (!world.getBlockAt(cx, headRoomY, cz).isPassable) continue
+                }
+
+                val nextKey = packPos(nx, ny, nz)
+                if (nextKey in closedSet) continue
+
+                val stepCost = (if (dx != 0 && dz != 0) 1.414 else 1.0) +
+                        (if (ny > cy) 0.45 else 0.0) +
+                        (if (isWaterBlock(nx, ny, nz)) 0.8 else 0.0)
+                val tentativeG = curG + stepCost
+
+                if (tentativeG < (gScore[nextKey] ?: Double.MAX_VALUE)) {
+                    cameFrom[nextKey] = curKey
+                    gScore[nextKey] = tentativeG
+                    openSet.add(PathNode(nextKey, tentativeG + heuristic(nx, ny, nz)))
+                }
+            }
+        }
+
+        if (bestKey == startKey) return
+
+        val reversed = ArrayList<Location>()
+        var trace = bestKey
+        while (trace != startKey) {
+            reversed.add(Location(world, unpackX(trace) + 0.5, unpackY(trace).toDouble(), unpackZ(trace) + 0.5))
+            trace = cameFrom[trace] ?: break
+        }
+        for (i in reversed.size - 1 downTo 0) {
+            waypoints.addLast(reversed[i])
+        }
+    }
+
+    private fun isColumnPassableAt(x: Int, y: Int, z: Int): Boolean {
+        if (!world.isChunkLoaded(x shr 4, z shr 4)) return false
+        if (y < world.minHeight || y + 1 >= world.maxHeight) return false
+        return world.getBlockAt(x, y, z).isPassable && world.getBlockAt(x, y + 1, z).isPassable
+    }
+
+    /**
+     * Resolves a walkable/swimmable Y at (x, z) from current height [fromY]:
+     * allows stepping up +1 block, staying flat, or dropping down up to -3 blocks.
+     */
+    private fun findStepY(x: Int, fromY: Int, z: Int): Int? {
+        if (!world.isChunkLoaded(x shr 4, z shr 4)) return null
+        val minY = world.minHeight + 1
+        val maxY = world.maxHeight - 2
+
+        // Check flat (0), jump up (+1), drop down (-1, -2, -3)
+        for (dy in intArrayOf(0, 1, -1, -2, -3)) {
+            val y = fromY + dy
+            if (y < minY || y > maxY) continue
+
+            val feet = world.getBlockAt(x, y, z)
+            val head = world.getBlockAt(x, y + 1, z)
+            if (!feet.isPassable || !head.isPassable) continue
+            if (feet.type == Material.CACTUS || feet.type == Material.SWEET_BERRY_BUSH) continue
+
+            val ground = world.getBlockAt(x, y - 1, z)
+            val solidGround = !ground.isPassable && !ground.isLiquid
+            val swimmableSurface = (feet.type == Material.WATER || feet.type == Material.BUBBLE_COLUMN) && head.type.isAir
+            if (solidGround || swimmableSurface) {
+                return y
+            }
+        }
+        return null
     }
 
     fun provoke(attacker: LivingEntity?) {
@@ -452,8 +788,9 @@ class ActiveTravellerFight(
             return true
         }
 
+        // Only vanish at daytime if unprovoked; once in combat with the player, fight to the end!
         val aliveMillis = System.currentTimeMillis() - spawnTimestampMillis
-        if (aliveMillis > 60_000L && plugin.travellerManager.isDaytime()) {
+        if (!isProvoked && aliveMillis > 60_000L && plugin.travellerManager.isDaytime()) {
             return true
         }
 
@@ -579,6 +916,7 @@ class ActiveTravellerFight(
 
     private fun triggerTravellerTeleport(target: LivingEntity) {
         isTeleporting = true
+        waypoints.clear()
         world.playSound(entity.location, Sound.ENTITY_EVOKER_PREPARE_ATTACK, SoundCategory.HOSTILE, 1.8f, 1.6f)
         world.playSound(entity.location, Sound.BLOCK_BELL_USE, SoundCategory.HOSTILE, 1.8f, 1.5f)
 
@@ -626,6 +964,8 @@ class ActiveTravellerFight(
                 }
 
                 entity.teleport(dest)
+                stuckTicks = 0
+                waypoints.clear()
                 world.playSound(dest, Sound.ENTITY_ENDERMAN_TELEPORT, SoundCategory.HOSTILE, 2.0f, 0.7f)
                 world.playSound(dest, Sound.ENTITY_SHULKER_TELEPORT, SoundCategory.HOSTILE, 1.8f, 0.6f)
                 world.playSound(dest, Sound.ITEM_TRIDENT_RIPTIDE_3, SoundCategory.HOSTILE, 1.5f, 1.6f)
@@ -833,6 +1173,7 @@ class ActiveTravellerFight(
 
     fun forceCleanup(killEntity: Boolean) {
         isCleanedUp = true
+        waypoints.clear()
         cancelAllTasks()
         plugin.bossBarManager.unregisterById(travellerId)
         travellerTeam?.unregister()
@@ -950,8 +1291,8 @@ class ActiveTravellerFight(
         repeat(12) {
             val angle = Random.nextDouble(0.0, 2.0 * PI)
             val r = Random.nextDouble(2.0, spreadRadius)
-            val bx = (targetLoc.x + cos(angle) * r).toInt()
-            val bz = (targetLoc.z + sin(angle) * r).toInt()
+            val bx = floor(targetLoc.x + cos(angle) * r).toInt()
+            val bz = floor(targetLoc.z + sin(angle) * r).toInt()
             if (!world.isChunkLoaded(bx shr 4, bz shr 4)) return@repeat
 
             val baseY = targetLoc.blockY
