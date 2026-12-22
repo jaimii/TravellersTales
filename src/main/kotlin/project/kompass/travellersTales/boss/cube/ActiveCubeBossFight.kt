@@ -18,6 +18,7 @@ import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.BossKillTracker
 import project.kompass.travellersTales.util.ExperienceUtil
 import project.kompass.travellersTales.util.mm
+import project.kompass.travellersTales.listener.MobDropProtectionListener
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
@@ -546,7 +547,7 @@ class ActiveCubeBossFight(
         val boots = plugin.cubeBossManager.createSpecialBoots(type)
         world.dropItemNaturally(dropLoc, boots) { item ->
             item.isGlowing = true
-            item.setInvulnerable(true)
+            MobDropProtectionListener.protectDrop(item)
             item.velocity = Vector(0.0, 0.35, 0.0)
         }
 

@@ -25,6 +25,7 @@ import project.kompass.travellersTales.boss.wither.WitherManager
 import project.kompass.travellersTales.command.TravellersTalesCommand
 import project.kompass.travellersTales.listener.BossWeaponResistanceListener
 import project.kompass.travellersTales.registry.MobKeys
+import project.kompass.travellersTales.listener.MobDropProtectionListener
 import project.kompass.travellersTales.util.mm
 
 class TravellersTales : JavaPlugin() {
@@ -104,16 +105,19 @@ class TravellersTales : JavaPlugin() {
         herobrineManager = HerobrineManager(this)
         server.pluginManager.registerEvents(HerobrineListener(this, herobrineManager), this)
 
-        // 10. Register ONLY the central /travellerstales (/tt) command
+        // 10. Mob drop protection listener
+        server.pluginManager.registerEvents(MobDropProtectionListener(), this)
+
+        // 11. Register ONLY the central /travellerstales (/trt) command
         lifecycleManager.registerEventHandler(LifecycleEvents.COMMANDS) { event ->
             event.registrar().register(
                 TravellersTalesCommand.create(this),
                 "Central command to summon and manage TravellersTales bosses",
-                listOf("tt")
+                listOf("trt")
             )
         }
 
-        // 11. Clean up any stray Withers, orphaned Mannequins/temp entities, and stale teams from a crash/reload
+        // 12. Clean up any stray Withers, orphaned Mannequins/temp entities, and stale teams from a crash/reload
         cleanupOrphansOnStartup()
     }
 

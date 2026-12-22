@@ -54,6 +54,8 @@ object MobKeys {
         private set
     lateinit var HEROBRINE_TUNNELER: NamespacedKey
         private set
+    lateinit var PROTECTED_MOB_DROP: NamespacedKey
+        private set
 
     fun init(plugin: TravellersTales) {
         MOB_ID = NamespacedKey(plugin, "custom_mob_id")
@@ -81,5 +83,6 @@ object MobKeys {
         HEROBRINE_MINION = NamespacedKey(plugin, "herobrine_minion")
         HEROBRINE_TRIDENT = NamespacedKey(plugin, "herobrine_trident")
         HEROBRINE_TUNNELER = NamespacedKey(plugin, "herobrine_tunneler")
+        PROTECTED_MOB_DROP = NamespacedKey(plugin, "protected_mob_drop")
     }
 }

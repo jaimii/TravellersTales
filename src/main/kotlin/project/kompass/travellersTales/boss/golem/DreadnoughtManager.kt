@@ -12,6 +12,7 @@ import org.bukkit.inventory.ItemStack
 import org.bukkit.persistence.PersistentDataType
 import org.bukkit.util.Vector
 import project.kompass.travellersTales.TravellersTales
+import project.kompass.travellersTales.listener.MobDropProtectionListener
 import project.kompass.travellersTales.registry.MobKeys
 import java.util.UUID
 
@@ -29,6 +30,7 @@ class DreadnoughtManager(private val plugin: TravellersTales) {
     )
 
     init {
+        // Re-attach any existing Dreadnought Golems in loaded worlds on startup/reload
         Bukkit.getScheduler().runTask(plugin, Runnable {
             for (world in Bukkit.getWorlds()) {
                 for (golem in world.getEntitiesByClass(IronGolem::class.java)) {
@@ -53,15 +55,23 @@ class DreadnoughtManager(private val plugin: TravellersTales) {
         return mobId == "dreadnought_golem"
     }
 
+    /**
+     * Re-binds a Dreadnought Golem when its chunk reloads, or restores its ActiveDreadnoughtFight
+     * if it was loaded from disk without an active fight in memory.
+     */
     fun rebindOrRestoreGolem(golem: IronGolem): ActiveDreadnoughtFight? {
         if (!golem.isValid || golem.isDead) return null
 
         val existing = activeFights[golem.uniqueId]
+        // If it was unloaded mid-death-animation (or saved at <= 1 HP while marked invulnerable), finish removing it cleanly
         if ((existing != null && existing.isDying) || (golem.isMarkedInvulnerable && golem.health <= 1.0)) {
             val dropLoc = golem.location.add(0.0, 1.2, 0.0)
-            golem.world.dropItemNaturally(dropLoc, ItemStack(Material.BEACON, 1)) { item ->
-                item.isGlowing = true
-                item.velocity = item.velocity.add(Vector(0.0, 0.25, 0.0))
+            generateDrops().forEach { stack ->
+                golem.world.dropItemNaturally(dropLoc, stack) { item ->
+                    item.isGlowing = true
+                    MobDropProtectionListener.protectDrop(item)
+                    item.velocity = item.velocity.add(Vector(0.0, 0.25, 0.0))
+                }
             }
             existing?.forceCleanup(killGolem = true)
             activeFights.remove(golem.uniqueId)

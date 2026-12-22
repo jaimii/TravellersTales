@@ -23,6 +23,7 @@ import project.kompass.travellersTales.boss.bar.BossBarSettings
 import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.ExperienceUtil
 import project.kompass.travellersTales.util.mm
+import project.kompass.travellersTales.listener.MobDropProtectionListener
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
@@ -2170,8 +2171,8 @@ class ActiveHerobrineFight(
             for (stack in rewards) {
                 world.dropItemNaturally(dropLoc, stack) { item ->
                     item.isGlowing = true
-                    item.setInvulnerable(true)
                     item.isUnlimitedLifetime = true
+                    MobDropProtectionListener.protectDrop(item)
                     item.velocity = Vector(0.0, 0.35, 0.0)
                 }
             }

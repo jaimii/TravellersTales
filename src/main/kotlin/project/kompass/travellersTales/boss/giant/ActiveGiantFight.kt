@@ -16,6 +16,7 @@ import project.kompass.travellersTales.TravellersTales
 import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.ExperienceUtil
 import project.kompass.travellersTales.util.mm
+import project.kompass.travellersTales.listener.MobDropProtectionListener
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
@@ -358,7 +359,9 @@ class ActiveGiantFight(
             spawnZombieBurst(torsoLoc, bloodData)
 
             plugin.giantManager.generateDrops().forEach { stack ->
-                world.dropItemNaturally(torsoLoc, stack)
+                world.dropItemNaturally(torsoLoc, stack) { item ->
+                    MobDropProtectionListener.protectDrop(item)
+                }
             }
 
             ExperienceUtil.spawnLevelOrbs(torsoLoc, config.expLevelsDropped, orbCount = 15)

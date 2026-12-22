@@ -23,6 +23,7 @@ import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.BossKillTracker
 import project.kompass.travellersTales.util.ExperienceUtil
 import project.kompass.travellersTales.util.mm
+import project.kompass.travellersTales.listener.MobDropProtectionListener
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
@@ -878,6 +879,7 @@ class ActiveWardenFight(
             drops.forEach { stack ->
                 targetWorld.dropItemNaturally(chestLoc, stack) { item ->
                     item.isGlowing = true
+                    MobDropProtectionListener.protectDrop(item)
                     item.velocity = item.velocity.add(Vector(0.0, 0.25, 0.0))
                 }
             }
