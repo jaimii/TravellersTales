@@ -172,7 +172,6 @@ class ActiveDragonFight(
         allCrystalsDestroyed = true
         cycleStepIndex = 0
 
-        // True Ending crystal shatter celebration + gray/white BossBar title flicker
         dragon.getLocation(scratchDragonLoc)
         world.playSound(scratchDragonLoc, Sound.BLOCK_GLASS_BREAK, SoundCategory.HOSTILE, 7f, 2.0f)
         world.playSound(scratchDragonLoc, Sound.BLOCK_GLASS_BREAK, SoundCategory.HOSTILE, 7f, 0.5f)
@@ -227,12 +226,19 @@ class ActiveDragonFight(
         dragonTeam?.addEntity(loadedDragon)
         syncNativeBossBar()
 
-        if (wasUnloaded && !hasDied && !inTotemClimax) {
+        if (wasUnloaded && !hasDied) {
             attackGeneration++
             inAttackSequence = false
             isPerchedNow = false
             isPerformingPerchHop = false
-            loadedDragon.phase = EnderDragon.Phase.CIRCLING
+            isFiringTotemBeam = false
+            if (inTotemClimax) {
+                isTotemAscending = false
+                lastCycleStepMillis = System.currentTimeMillis()
+                loadedDragon.phase = EnderDragon.Phase.HOVER
+            } else {
+                loadedDragon.phase = EnderDragon.Phase.CIRCLING
+            }
         }
     }
 
@@ -611,6 +617,7 @@ class ActiveDragonFight(
             if (inTotemClimax && !isTotemAscending && !isFiringTotemBeam) {
                 totemHoverLocation?.let { hoverLoc ->
                     hoverLoc.yaw = (hoverLoc.yaw + 2.5f) % 360f
+                    hoverLoc.pitch = 0f
                     dragon.teleport(hoverLoc)
                     dragon.velocity = Vector(0.0, 0.0, 0.0)
                     dragon.phase = EnderDragon.Phase.HOVER
@@ -695,7 +702,7 @@ class ActiveDragonFight(
 
             val now = System.currentTimeMillis()
             if (inTotemClimax) {
-                if ((now - lastCycleStepMillis) >= 3500L && resolveTargetPlayer() != null) {
+                if ((now - lastCycleStepMillis) >= 2500L && resolveTargetPlayer() != null) {
                     executeNextTotemCycleAttack()
                 }
             } else {
@@ -758,7 +765,6 @@ class ActiveDragonFight(
         if (topY < 45) return
         val gy = topY + 1.0
 
-        // Outward directional ground ring wave (like true_ending:ambience/wave_particle)
         scratchLoc.world = world
         scratchLoc.set(x, gy + 0.2, z)
         for (i in 0 until 18) {
@@ -883,7 +889,6 @@ class ActiveDragonFight(
         if (dir.lengthSquared() < 1e-4) return
         dir.normalize()
 
-        // True Ending offset shots rotate +-3..+-5 degrees in yaw/pitch
         if (applySpreadOffset) {
             val yawOffsetRad = Math.toRadians((if (Random.nextBoolean()) 1 else -1) * Random.nextDouble(3.0, 5.0))
             val pitchOffsetRad = Math.toRadians((if (Random.nextBoolean()) 1 else -1) * Random.nextDouble(3.0, 5.0))
@@ -910,7 +915,6 @@ class ActiveDragonFight(
                 cancelTask(task)
                 return@runTimer
             }
-            // Match True Ending acceleration: 0.25 -> 0.5 -> 0.9 -> 1.3
             speed = when {
                 step <= 10 -> 0.25
                 step <= 20 -> 0.50
@@ -989,7 +993,6 @@ class ActiveDragonFight(
             cloud.addCustomEffect(PotionEffect(PotionEffectType.INSTANT_DAMAGE, 1, 0), true)
         }
 
-        // Split damage (True Ending style): 8 blockable + 8 shield-piercing
         val blockableSource = DamageSource.builder(DamageType.DRAGON_BREATH)
             .withCausingEntity(dragon)
             .withDirectEntity(dragon)
@@ -1002,7 +1005,7 @@ class ActiveDragonFight(
         for (p in world.players) {
             if (!isValidPlayer(p)) continue
             p.getLocation(scratchPlayerLoc)
-            if (scratchPlayerLoc.distanceSquared(impactLoc) <= 12.25) { // 3.5^2
+            if (scratchPlayerLoc.distanceSquared(impactLoc) <= 12.25) {
                 p.damage(8.0, blockableSource)
                 if (p.isValid && !p.isDead) {
                     p.noDamageTicks = 0
@@ -1211,7 +1214,6 @@ class ActiveDragonFight(
             val cosA = cos(angle)
             val sinA = sin(angle)
             scratchLoc.set(gx + cosA * 5.0, gy, gz + sinA * 5.0)
-            // Outward-drifting warning wave matching true_ending:boss/dive/circle_ring_warn
             world.spawnParticle(Particle.DRAGON_BREATH, scratchLoc, 0, cosA, 0.0, sinA, 0.08, 1.0f)
             if (i % 3 == 0) {
                 world.spawnParticle(Particle.DUST, scratchLoc, 1, 0.02, 0.02, 0.02, 0.0, dust)
@@ -1348,8 +1350,8 @@ class ActiveDragonFight(
             .withDirectEntity(dragon)
             .build()
 
-        val outerRadiusSq = if (isDecoy) 64.0 else 144.0 // 8b decoy / 12b main
-        val innerRadiusSq = if (isDecoy) 20.25 else 36.0 // 4.5b decoy / 6b main
+        val outerRadiusSq = if (isDecoy) 64.0 else 144.0
+        val innerRadiusSq = if (isDecoy) 20.25 else 36.0
         for (p in world.players) {
             if (!isValidPlayer(p)) continue
             p.getLocation(scratchPlayerLoc)
@@ -1708,6 +1710,9 @@ class ActiveDragonFight(
             if (gen != attackGeneration || !ensureLiveDragon() || hasDied || (!fromTotemHover && inTotemClimax) || tick > totalTicks) {
                 cancelTask(laserTask)
                 isFiringTotemBeam = false
+                if (fromTotemHover) {
+                    totemHoverLocation?.pitch = 0f
+                }
                 if (gen == attackGeneration) {
                     inAttackSequence = false
                     lastCycleStepMillis = System.currentTimeMillis()
@@ -1855,7 +1860,6 @@ class ActiveDragonFight(
             stepIdx++
         }
 
-        // True Ending damage model: 24 shield-piercing damage respecting vanilla invulnerability frames
         for (p in world.players) {
             if (!isValidPlayer(p)) continue
             p.getLocation(scratchPlayerLoc)
@@ -1867,7 +1871,7 @@ class ActiveDragonFight(
                 pointToSegmentDistanceSquared(px, py + p.eyeHeight, pz, ax, ay, az, bx, by, bz)
             )
             val hitImpactSq = (px - bx) * (px - bx) + (py - by) * (py - by) + (pz - bz) * (pz - bz)
-            if (minSegDistSq <= 2.25 || hitImpactSq <= 20.25) { // 1.5b ray / 4.5b ground hit
+            if (minSegDistSq <= 2.25 || hitImpactSq <= 20.25) {
                 inflictTrueEndingLaserHit(p)
             }
         }
@@ -1888,7 +1892,6 @@ class ActiveDragonFight(
             }
         }
 
-        // Ground impact FX, pearl shatter, 10% lingering breath cloud & silent burst firework pop
         scratchLoc.set(bx, by + 0.4, bz)
         world.spawnParticle(Particle.FLASH, scratchLoc, 1, 0.2, 0.2, 0.2, 0.0, primaryColor)
         world.spawnParticle(Particle.EXPLOSION, scratchLoc, 2, 0.5, 0.2, 0.5, 0.0)
@@ -1949,7 +1952,7 @@ class ActiveDragonFight(
             rocket.persistentDataContainer.set(MobKeys.WITHER_TEMP_ENTITY, PersistentDataType.BYTE, 1)
             rocket.isSilent = true
             rocket.shooter = dragon
-            rocket.fireworkMeta = (rocket.fireworkMeta).apply {
+            rocket.fireworkMeta = (rocket.fireworkMeta as FireworkMeta).apply {
                 power = 0
                 addEffects(*effects)
             }
@@ -1958,7 +1961,7 @@ class ActiveDragonFight(
     }
 
     // ========================================================================
-    // PHASE 6 (TOTEM CLIMAX): PERIMETER RING, LEVITATION PAD, HEARTBEAT & CYCLE
+    // PHASE 6 (TOTEM CLIMAX): PERIMETER RING, LEVITATION CLOUD/PAD, HEARTBEAT & CYCLE
     // ========================================================================
 
     private fun triggerTotemShockwaveAttack() {
@@ -2064,9 +2067,8 @@ class ActiveDragonFight(
                 isTotemAscending = false
                 inAttackSequence = false
                 lastCycleStepMillis = System.currentTimeMillis()
-                totemHoverLocation = curLoc.clone()
+                totemHoverLocation = curLoc.clone().apply { pitch = 0f }
 
-                // True Ending phase_totem_growl + 36-point swirling perimeter ring
                 world.playSound(curLoc, Sound.ENTITY_ENDER_DRAGON_GROWL, SoundCategory.HOSTILE, 7f, 0.6f)
                 world.playSound(curLoc, Sound.ENTITY_ENDER_DRAGON_GROWL, SoundCategory.HOSTILE, 7f, 0.5f)
                 world.playSound(curLoc, Sound.ENTITY_ENDER_DRAGON_GROWL, SoundCategory.HOSTILE, 7f, 1.0f)
@@ -2077,7 +2079,7 @@ class ActiveDragonFight(
             }
         }
 
-        // Portal Levitation Pad (True Ending EFFECT aura + smoother Levitation II-III) + 4-pitch Heartbeat
+        // Portal Levitation Cloud + Stream (covers portal floor up to dragon) + 4-pitch Heartbeat
         var portalLoopTask: BukkitTask? = null
         portalLoopTask = runTimer(1L, 5L) {
             if (!ensureLiveDragon() || hasDied) {
@@ -2086,12 +2088,15 @@ class ActiveDragonFight(
             }
             val pCenter = getPortalPerchLocation()
             scratchLoc.world = world
-            scratchLoc.set(pCenter.x, pCenter.y + 0.5, pCenter.z)
-            world.spawnParticle(Particle.EFFECT, scratchLoc, 12, 2.0, 2.0, 2.0, 1.0)
 
-            for (h in 1..30 step 3) {
+            // Base levitation cloud on the exit portal floor/basin
+            scratchLoc.set(pCenter.x, pCenter.y - 3.0, pCenter.z)
+            world.spawnParticle(Particle.CLOUD, scratchLoc, 10, 2.2, 0.4, 2.2, 0.02)
+            world.spawnParticle(Particle.EFFECT, scratchLoc, 14, 2.2, 1.2, 2.2, 1.0)
+
+            for (h in -3..30 step 3) {
                 scratchLoc.set(pCenter.x, pCenter.y + h, pCenter.z)
-                world.spawnParticle(Particle.BUBBLE_POP, scratchLoc, 6, 1.8, 1.2, 1.8, 0.05)
+                world.spawnParticle(Particle.BUBBLE_POP, scratchLoc, 8, 1.8, 1.2, 1.8, 0.05)
                 world.spawnParticle(Particle.END_ROD, scratchLoc, 2, 1.4, 1.0, 1.4, 0.02)
             }
 
@@ -2100,8 +2105,8 @@ class ActiveDragonFight(
                 p.getLocation(scratchPlayerLoc)
                 val dx = scratchPlayerLoc.x - pCenter.x
                 val dz = scratchPlayerLoc.z - pCenter.z
-                if ((dx * dx + dz * dz) <= 25.0 && scratchPlayerLoc.y in (pCenter.y - 2.0)..(pCenter.y + 36.0)) {
-                    p.addPotionEffect(PotionEffect(PotionEffectType.LEVITATION, 45, 2, false, false, true))
+                if ((dx * dx + dz * dz) <= 36.0 && scratchPlayerLoc.y in (pCenter.y - 6.0)..(pCenter.y + 36.0)) {
+                    p.addPotionEffect(PotionEffect(PotionEffectType.LEVITATION, 40, 5, false, false, true))
                     p.addPotionEffect(PotionEffect(PotionEffectType.SLOW_FALLING, 160, 0, false, false, true))
                 }
             }
@@ -2114,7 +2119,6 @@ class ActiveDragonFight(
                 world.spawnParticle(Particle.TOTEM_OF_UNDYING, scratchDragonLoc, 10, 2.2, 1.8, 2.2, 0.14)
 
                 if (totemRepulseTimerTicks % 20 == 0) {
-                    // 4 layered heartbeat pitches from true_ending:boss/phase_totem
                     world.playSound(scratchDragonLoc, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 6f, 2.0f)
                     world.playSound(scratchDragonLoc, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 6f, 1.2f)
                     world.playSound(scratchDragonLoc, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 6f, 0.8f)
@@ -2184,7 +2188,6 @@ class ActiveDragonFight(
                     val dx = 0.5 - px[i]
                     val dz = 0.5 - pz[i]
                     val dist = sqrt(dx * dx + dz * dz).coerceAtLeast(1.0)
-                    // Tangential orbit around (0.5, 80, 0.5)
                     px[i] += (-dz / dist) * 0.6
                     pz[i] += (dx / dist) * 0.6
                 }
@@ -2329,7 +2332,6 @@ class ActiveDragonFight(
             val bz = floor(pillarVec.z).toInt()
             if (!world.isChunkLoaded(bx shr 4, bz shr 4)) return@forEach
 
-            // Scan downward from Y=110 to Y=55 until hitting BEDROCK cap with IRON_BARS above (mirrors true_ending:boss/phantom/summon)
             var bedrockY = -1
             for (y in 110 downTo 55) {
                 if (world.getBlockAt(bx, y, bz).type == Material.BEDROCK) {
@@ -2361,7 +2363,6 @@ class ActiveDragonFight(
             p.persistentDataContainer.set(MobKeys.WITHER_TEMP_ENTITY, PersistentDataType.BYTE, 1)
             p.addScoreboardTag("te_guard_phantom")
             p.setAI(false)
-            // Resistance 255 (NOT Invulnerable) so Survival players can shoot/hit it to trigger dive!
             p.setInvulnerable(false)
             p.addPotionEffect(PotionEffect(PotionEffectType.RESISTANCE, PotionEffect.INFINITE_DURATION, 255, false, false, false))
         }
@@ -2383,7 +2384,7 @@ class ActiveDragonFight(
                 val targetLoc = towerLoc.clone().add(cos(rad) * 12.0, 6.0, sin(rad) * 12.0)
                 val toCenter = towerLoc.toVector().subtract(targetLoc.toVector())
                 targetLoc.setDirection(toCenter)
-                targetLoc.yaw -= 90f // Tangential flight orientation
+                targetLoc.yaw -= 90f
                 phantom.teleport(targetLoc)
                 world.spawnParticle(Particle.EFFECT, targetLoc, 1, 0.2, 0.2, 0.2, 0.0)
 
@@ -2479,7 +2480,6 @@ class ActiveDragonFight(
         }
         participants.forEach { BossKillTracker.recordBossKill(it, "ender_dragon") }
 
-        // Clear lingering breath clouds owned by this dragon and remaining guard phantoms
         for (ent in world.getEntitiesByClasses(AreaEffectCloud::class.java, Phantom::class.java, EnderDragon::class.java)) {
             if (ent is AreaEffectCloud && ent.ownerUniqueId == dragonId) {
                 ent.remove()
@@ -2488,7 +2488,6 @@ class ActiveDragonFight(
             }
         }
 
-        // Layered True Ending death soundscape
         world.playSound(dLoc, Sound.ENTITY_WARDEN_SONIC_BOOM, SoundCategory.HOSTILE, 6f, 0.5f)
         world.playSound(dLoc, Sound.ENTITY_WARDEN_SONIC_BOOM, SoundCategory.HOSTILE, 6f, 0.9f)
         world.playSound(dLoc, Sound.ENTITY_WARDEN_SONIC_BOOM, SoundCategory.HOSTILE, 6f, 1.5f)
@@ -2514,7 +2513,6 @@ class ActiveDragonFight(
             world.spawnParticle(Particle.FIREWORK, portalLoc, 2, dx * 0.6, 0.2, dz * 0.6, 0.05)
         }
 
-        // Exit portal expanding DRAGON_BREATH waves (ticks 200..300 after death, matching true_ending:ambience/exitportal)
         val waveOrigin = portalLoc.clone().subtract(0.0, 2.5, 0.0)
         for (delay in 200L..300L step 10L) {
             Bukkit.getScheduler().runTaskLater(plugin, Runnable {
