@@ -3,6 +3,7 @@ package project.kompass.travellersTales.boss.herobrine
 import org.bukkit.*
 import org.bukkit.attribute.Attribute
 import org.bukkit.attribute.AttributeModifier
+import org.bukkit.block.Block
 import org.bukkit.damage.DamageSource
 import org.bukkit.damage.DamageType
 import org.bukkit.entity.*
@@ -85,44 +86,15 @@ class HerobrineListener(
     }
 
     // ========================================================================
-    // 2. AUTOMATIC BOSS KILL TRACKING ACROSS ALL 7 BOSSES
+    // 2. TRAVELLER BOSS KILL TRACKING (OTHER 6 BOSSES TRACK DIRECTLY)
     // ========================================================================
 
     @EventHandler(priority = EventPriority.LOWEST)
     fun onAnyBossDeathTrack(event: EntityDeathEvent) {
-        val entity = event.entity
+        val entity = event.entity as? Mannequin ?: return
         val bossId = entity.persistentDataContainer.get(MobKeys.MOB_ID, PersistentDataType.STRING) ?: return
-
-        if (bossId == "world_slime" || bossId == "magma_core") {
-            val cubeFight = plugin.cubeBossManager.getFightByEntity(entity) ?: return
-            if (cubeFight.currentPhase != 2 || cubeFight.activeCubes.size > 1) {
-                return
-            }
-        }
-
-        if (bossId in BossKillTracker.REQUIRED_BOSS_IDS) {
+        if (bossId == "the_traveller") {
             awardBossKillToParticipants(entity, bossId)
-        }
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR)
-    fun onCustomDeathAnimationBossKillTrack(event: EntityDamageEvent) {
-        val entity = event.entity as? LivingEntity ?: return
-        val bossId = entity.persistentDataContainer.get(MobKeys.MOB_ID, PersistentDataType.STRING) ?: return
-
-        when (bossId) {
-            "the_warden" -> {
-                val fight = (entity as? Warden)?.let { plugin.wardenManager.getFight(it) } ?: return
-                if (fight.isDying) {
-                    awardBossKillToParticipants(entity, "the_warden")
-                }
-            }
-            "giant" -> {
-                val fight = (entity as? Giant)?.let { plugin.giantManager.getFight(it) } ?: return
-                if (fight.isDying) {
-                    awardBossKillToParticipants(entity, "giant")
-                }
-            }
         }
     }
 
@@ -147,10 +119,10 @@ class HerobrineListener(
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun onMobTargetNearHerobrine(event: EntityTargetLivingEntityEvent) {
+        if (manager.activeFights.isEmpty()) return
         val mob = event.entity as? Mob ?: return
         val target = event.target ?: return
 
-        // Iron Golems (including Dreadnought) are NOT scared and actively attack Herobrine/Steves
         if (mob is IronGolem) return
 
         val pdc = mob.persistentDataContainer
@@ -176,9 +148,9 @@ class HerobrineListener(
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun onProjectileHit(event: ProjectileHitEvent) {
+        if (manager.activeFights.isEmpty()) return
         val projectile = event.entity
 
-        // A. Herobrine's Tridents (Type 1 = Channeling Stun Trident, Type 2 = Dome Homing Trident)
         val tridentMode = if (projectile is Trident) {
             projectile.persistentDataContainer.get(MobKeys.HEROBRINE_TRIDENT, PersistentDataType.BYTE)
         } else null
@@ -228,7 +200,6 @@ class HerobrineListener(
 
         val hitEntity = event.hitEntity as? Mannequin ?: return
 
-        // B. Friendly fire filter between Herobrine and his Steves
         val shooter = projectile.shooter
         if (shooter is Mannequin) {
             val shooterIsAllied = manager.getFight(shooter) != null ||
@@ -245,7 +216,6 @@ class HerobrineListener(
         val fight = manager.getFight(hitEntity) ?: return
         if (projectile.shooter == fight.mannequin) return
 
-        // C. Herobrine ALWAYS reflects Wind Charges & Fireballs back at the shooter!
         if (projectile is Fireball || projectile is AbstractWindCharge) {
             event.isCancelled = true
             fight.mannequin.swingMainHand()
@@ -258,7 +228,6 @@ class HerobrineListener(
 
         val arrowOrTrident = projectile as? AbstractArrow ?: return
 
-        // D. Herobrine ALWAYS parries Trident projectiles back at the shooter!
         if (arrowOrTrident is Trident) {
             event.isCancelled = true
             fight.mannequin.swingMainHand()
@@ -269,7 +238,6 @@ class HerobrineListener(
             return
         }
 
-        // E. Reflect all Arrow types (Normal, Tipped, Spectral) while floating invulnerable
         if (fight.isFloatingInvulnerable) {
             event.isCancelled = true
             reflectProjectileBackToShooter(fight.mannequin, arrowOrTrident)
@@ -326,6 +294,7 @@ class HerobrineListener(
     }
 
     private fun applyStunJumpLock(player: Player, durationTicks: Int) {
+        val playerId = player.uniqueId
         val jumpAttr = player.getAttribute(Attribute.JUMP_STRENGTH) ?: return
         jumpAttr.getModifier(stunJumpLockKey)?.let { jumpAttr.removeModifier(it) }
         jumpAttr.addModifier(
@@ -334,8 +303,9 @@ class HerobrineListener(
         player.velocity = Vector(0.0, player.velocity.y.coerceAtMost(0.0), 0.0)
 
         Bukkit.getScheduler().runTaskLater(plugin, Runnable {
-            player.getAttribute(Attribute.JUMP_STRENGTH)?.getModifier(stunJumpLockKey)?.let { mod ->
-                player.getAttribute(Attribute.JUMP_STRENGTH)?.removeModifier(mod)
+            val livePlayer = Bukkit.getPlayer(playerId) ?: return@Runnable
+            livePlayer.getAttribute(Attribute.JUMP_STRENGTH)?.let { attr ->
+                attr.getModifier(stunJumpLockKey)?.let { attr.removeModifier(it) }
             }
         }, durationTicks.toLong())
     }
@@ -425,9 +395,9 @@ class HerobrineListener(
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onMannequinDamagedByEntity(event: EntityDamageByEntityEvent) {
+        if (manager.activeFights.isEmpty()) return
         val victim = event.entity as? Mannequin ?: return
 
-        // Case A: Steve Minion Shield Block (35% melee block) & Axe/Shield Stun
         if (victim.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) {
             val fight = manager.getFightBySteve(victim) ?: return
 
@@ -471,7 +441,6 @@ class HerobrineListener(
             return
         }
 
-        // Case B: Safety fallback for Tridents, Wind Charges, and Fireballs hitting Herobrine
         val fight = manager.getFight(victim) ?: return
         val damager = event.damager
         if (damager is Projectile && damager.shooter != fight.mannequin) {
@@ -485,6 +454,7 @@ class HerobrineListener(
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun onHerobrineDamaged(event: EntityDamageEvent) {
+        if (manager.activeFights.isEmpty()) return
         val mannequin = event.entity as? Mannequin ?: return
 
         if (mannequin.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) {
@@ -576,7 +546,7 @@ class HerobrineListener(
     }
 
     // ========================================================================
-    // 6. "THE HERO'S TUNNELER" 3x3 MINING HANDLER (PDC-PERSISTENT)
+    // 6. "THE HERO'S TUNNELER" 3x3 MINING HANDLER (CLAIM-SAFE + LIQUID-SAFE)
     // ========================================================================
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
@@ -596,8 +566,8 @@ class HerobrineListener(
                     for (dz in -1..1) {
                         if (dx == 0 && dy == 0 && dz == 0) continue
                         val b = center.getRelative(dx, dy, dz)
-                        if (isTunnelerBreakable(b.type)) {
-                            b.breakNaturally(tool, true)
+                        if (isTunnelerBreakable(b)) {
+                            player.breakBlock(b)
                         }
                     }
                 }
@@ -607,8 +577,9 @@ class HerobrineListener(
         }
     }
 
-    private fun isTunnelerBreakable(mat: Material): Boolean {
-        if (mat.isAir || !mat.isBlock || mat.hardness < 0f) return false
+    private fun isTunnelerBreakable(block: Block): Boolean {
+        val mat = block.type
+        if (mat.isAir || block.isLiquid || !mat.isBlock || mat.hardness < 0f) return false
         return mat != Material.BEDROCK &&
                 mat != Material.BARRIER &&
                 mat != Material.END_PORTAL_FRAME &&
@@ -625,6 +596,7 @@ class HerobrineListener(
 
     @EventHandler(priority = EventPriority.MONITOR)
     fun onPlayerJoin(event: PlayerJoinEvent) {
+        if (manager.activeFights.isEmpty()) return
         for (fight in manager.activeFights.values) {
             if (!fight.isDeadOrRemoved) {
                 HerobrinePacketController.sendTablistAdd(event.player, fight.tablistUuid, "Herobrine")
@@ -634,6 +606,7 @@ class HerobrineListener(
 
     @EventHandler(priority = EventPriority.HIGH)
     fun onPlayerDeath(event: PlayerDeathEvent) {
+        if (manager.activeFights.isEmpty()) return
         val player = event.player
         val lastDamage = player.lastDamageCause as? EntityDamageByEntityEvent ?: return
 
@@ -653,6 +626,7 @@ class HerobrineListener(
 
     @EventHandler(priority = EventPriority.NORMAL)
     fun onMannequinDeath(event: EntityDeathEvent) {
+        if (manager.activeFights.isEmpty()) return
         val entity = event.entity as? Mannequin ?: return
 
         if (entity.persistentDataContainer.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE)) {

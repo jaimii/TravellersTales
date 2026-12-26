@@ -2,6 +2,7 @@ package project.kompass.travellersTales.boss.bar
 
 import net.kyori.adventure.bossbar.BossBar
 import org.bukkit.Bukkit
+import org.bukkit.Location
 import org.bukkit.attribute.Attribute
 import org.bukkit.entity.Boss
 import org.bukkit.entity.EnderDragon
@@ -29,7 +30,10 @@ class BossBarManager : Listener {
     )
 
     private val activeBars = HashMap<UUID, TrackedBossBar>()
+    private val scratchBossIds = ArrayList<UUID>()
     private val scratchTargetIds = HashSet<UUID>()
+    private val scratchBossLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchPlayerLoc = Location(null, 0.0, 0.0, 0.0)
 
     companion object {
         private const val TICK_PERIOD = 10L
@@ -52,6 +56,7 @@ class BossBarManager : Listener {
             existing.bar.name(settings.title.mm())
             existing.bar.color(settings.color)
             existing.bar.overlay(settings.overlay)
+            existing.bar.flags(settings.flags)
             updateBossBarProgress(existing)
             updateBossBarVisibility(existing)
             return existing.bar
@@ -121,13 +126,17 @@ class BossBarManager : Listener {
     }
 
     fun clearAllBars() {
-        for (bossId in activeBars.keys.toList()) {
-            unregisterById(bossId)
+        scratchBossIds.clear()
+        scratchBossIds.addAll(activeBars.keys)
+        for (i in 0 until scratchBossIds.size) {
+            unregisterById(scratchBossIds[i])
         }
+        scratchBossIds.clear()
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     fun onEntitiesLoad(event: EntitiesLoadEvent) {
+        if (activeBars.isEmpty()) return
         for (entity in event.entities) {
             if (entity is LivingEntity) {
                 val tracked = activeBars[entity.uniqueId]
@@ -143,14 +152,17 @@ class BossBarManager : Listener {
 
     @EventHandler
     fun onBossDeath(event: EntityDeathEvent) {
+        if (activeBars.isEmpty()) return
         unregisterById(event.entity.uniqueId)
     }
 
     @EventHandler
     fun onPlayerQuit(event: PlayerQuitEvent) {
+        if (activeBars.isEmpty()) return
         val player = event.player
+        val pid = player.uniqueId
         activeBars.values.forEach { tracked ->
-            if (tracked.viewers.remove(player.uniqueId)) {
+            if (tracked.viewers.remove(pid)) {
                 player.hideBossBar(tracked.bar)
             }
         }
@@ -158,9 +170,12 @@ class BossBarManager : Listener {
 
     @EventHandler
     fun onPlayerChangedWorld(event: PlayerChangedWorldEvent) {
+        if (activeBars.isEmpty()) return
         val player = event.player
+        val pid = player.uniqueId
+        val pWorld = player.world
         activeBars.values.forEach { tracked ->
-            if (player.world != tracked.boss.world && tracked.viewers.remove(player.uniqueId)) {
+            if (pWorld != tracked.boss.world && tracked.viewers.remove(pid)) {
                 player.hideBossBar(tracked.bar)
             }
         }
@@ -169,7 +184,11 @@ class BossBarManager : Listener {
     private fun tick() {
         if (activeBars.isEmpty()) return
 
-        for (bossId in activeBars.keys.toList()) {
+        scratchBossIds.clear()
+        scratchBossIds.addAll(activeBars.keys)
+
+        for (i in 0 until scratchBossIds.size) {
+            val bossId = scratchBossIds[i]
             val tracked = activeBars[bossId] ?: continue
             var boss = tracked.boss
 
@@ -187,13 +206,13 @@ class BossBarManager : Listener {
                     }
                     tracked.boss = live
                     boss = live
+                    hideVanillaBar(boss)
                 } else {
                     clearBarViewers(tracked)
                     continue
                 }
             }
 
-            hideVanillaBar(boss)
             updateBossBarProgress(tracked)
             updateBossBarVisibility(tracked)
         }
@@ -212,13 +231,19 @@ class BossBarManager : Listener {
     private fun updateBossBarVisibility(tracked: TrackedBossBar) {
         val boss = tracked.boss
         val bossWorld = boss.world
-        val bossLoc = boss.location
+        boss.getLocation(scratchBossLoc)
+        val bx = scratchBossLoc.x
+        val by = scratchBossLoc.y
+        val bz = scratchBossLoc.z
         val radiusSq = tracked.settings.radiusSquared
 
         scratchTargetIds.clear()
         for (player in bossWorld.players) {
-            if (player.world != bossWorld) continue
-            if (player.location.distanceSquared(bossLoc) <= radiusSq) {
+            player.getLocation(scratchPlayerLoc)
+            val dx = scratchPlayerLoc.x - bx
+            val dy = scratchPlayerLoc.y - by
+            val dz = scratchPlayerLoc.z - bz
+            if ((dx * dx + dy * dy + dz * dz) <= radiusSq) {
                 val pid = player.uniqueId
                 scratchTargetIds.add(pid)
                 if (tracked.viewers.add(pid)) {

@@ -1,6 +1,7 @@
 package project.kompass.travellersTales.listener
 
 import org.bukkit.Bukkit
+import org.bukkit.Location
 import org.bukkit.damage.DamageType
 import org.bukkit.entity.Item
 import org.bukkit.entity.Player
@@ -18,11 +19,11 @@ import java.util.UUID
 
 class MobDropProtectionListener : Listener {
 
-    private data class DeathDropWindow(
-        val worldUid: UUID,
-        val x: Double,
-        val y: Double,
-        val z: Double
+    private class DeathDropWindow(
+        var worldUid: UUID? = null,
+        var x: Double = 0.0,
+        var y: Double = 0.0,
+        var z: Double = 0.0
     )
 
     companion object {
@@ -47,8 +48,11 @@ class MobDropProtectionListener : Listener {
         }
     }
 
-    private val recentDeaths = ArrayList<DeathDropWindow>(4)
+    private val recentDeaths = ArrayList<DeathDropWindow>(8)
+    private var activeDeathCount: Int = 0
     private var lastDeathTick: Int = -1
+    private val scratchDeathLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchItemLoc = Location(null, 0.0, 0.0, 0.0)
 
     /**
      * Records non-player mob/boss deaths that have drops so the Item entities spawned
@@ -61,12 +65,21 @@ class MobDropProtectionListener : Listener {
 
         val tick = Bukkit.getCurrentTick()
         if (tick != lastDeathTick) {
-            recentDeaths.clear()
+            activeDeathCount = 0
             lastDeathTick = tick
         }
 
-        val loc = entity.location
-        recentDeaths.add(DeathDropWindow(entity.world.uid, loc.x, loc.y, loc.z))
+        entity.getLocation(scratchDeathLoc)
+        val slot = if (activeDeathCount < recentDeaths.size) {
+            recentDeaths[activeDeathCount]
+        } else {
+            DeathDropWindow().also { recentDeaths.add(it) }
+        }
+        slot.worldUid = entity.world.uid
+        slot.x = scratchDeathLoc.x
+        slot.y = scratchDeathLoc.y
+        slot.z = scratchDeathLoc.z
+        activeDeathCount++
     }
 
     /**
@@ -74,11 +87,11 @@ class MobDropProtectionListener : Listener {
      */
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
     fun onItemSpawn(event: ItemSpawnEvent) {
-        if (recentDeaths.isEmpty()) return
+        if (activeDeathCount == 0) return
 
         val tick = Bukkit.getCurrentTick()
         if (tick != lastDeathTick) {
-            recentDeaths.clear()
+            activeDeathCount = 0
             return
         }
 
@@ -86,14 +99,18 @@ class MobDropProtectionListener : Listener {
         // Never tag items thrown by a player
         if (item.thrower != null) return
 
-        val loc = item.location
         val worldUid = item.world.uid
-        for (i in 0 until recentDeaths.size) {
+        var locLoaded = false
+        for (i in 0 until activeDeathCount) {
             val d = recentDeaths[i]
             if (d.worldUid != worldUid) continue
-            val dx = loc.x - d.x
-            val dy = loc.y - d.y
-            val dz = loc.z - d.z
+            if (!locLoaded) {
+                item.getLocation(scratchItemLoc)
+                locLoaded = true
+            }
+            val dx = scratchItemLoc.x - d.x
+            val dy = scratchItemLoc.y - d.y
+            val dz = scratchItemLoc.z - d.z
             if ((dx * dx + dy * dy + dz * dz) <= 6.25) { // Within 2.5 blocks of death position
                 protectDrop(item)
                 return

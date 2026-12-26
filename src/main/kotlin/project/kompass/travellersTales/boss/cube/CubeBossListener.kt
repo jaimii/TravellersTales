@@ -64,11 +64,15 @@ class CubeBossListener(
     /**
      * Universal 3-Day Deferral Hook:
      * If ANY boss is killed by a player, defer Giant & Traveller spawns for 3 days for all participants.
+     * (Cube bosses defer inside completeFightAndDropRewards() once both Phase 2 twins die.)
      */
     @EventHandler(priority = EventPriority.MONITOR)
     fun onAnyBossKilledDeferNightBosses(event: EntityDeathEvent) {
         val entity = event.entity
-        if (!entity.persistentDataContainer.has(MobKeys.MOB_ID, PersistentDataType.STRING)) return
+        val mobId = entity.persistentDataContainer.get(MobKeys.MOB_ID, PersistentDataType.STRING) ?: return
+        if (mobId == CubeBossType.WORLD_SLIME.mobId || mobId == CubeBossType.MAGMA_CORE.mobId) {
+            return
+        }
 
         val participants = HashSet<Player>()
         entity.killer?.let { participants.add(it) }
@@ -139,6 +143,7 @@ class CubeBossListener(
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun onVanillaSlimeSplit(event: SlimeSplitEvent) {
+        if (manager.activeFights.isEmpty()) return
         if (manager.getFightByEntity(event.entity) != null) {
             event.isCancelled = true
         }
@@ -146,6 +151,7 @@ class CubeBossListener(
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onCubeBossCombat(event: EntityDamageByEntityEvent) {
+        if (manager.activeFights.isEmpty()) return
         val attackerCube = event.damager as? AbstractCubeMob ?: return
         val fight = manager.getFightByEntity(attackerCube) ?: return
         val victim = event.entity as? LivingEntity ?: return
@@ -158,17 +164,25 @@ class CubeBossListener(
         val entity = event.entity
         val dmgType = event.damageSource.damageType
 
-        if (entity is AbstractCubeMob && dmgType == DamageType.FALL) {
-            if (manager.getFightByEntity(entity) != null) {
+        if (entity is AbstractCubeMob) {
+            if (dmgType == DamageType.FALL && manager.activeFights.isNotEmpty() && manager.getFightByEntity(entity) != null) {
                 event.isCancelled = true
-                return
             }
+            return
         }
 
         val player = entity as? Player ?: return
+        // Fast filter on DamageType BEFORE inspecting boots ItemMeta / PDC
+        val isFall = (dmgType == DamageType.FALL)
+        val isFireOrHotFloor = (dmgType == DamageType.HOT_FLOOR ||
+                dmgType == DamageType.IN_FIRE ||
+                dmgType == DamageType.ON_FIRE ||
+                dmgType == DamageType.CAMPFIRE)
+        if (!isFall && !isFireOrHotFloor) return
+
         val bootsType = manager.getEquippedSpecialBootsType(player) ?: return
 
-        if (bootsType == CubeBossType.WORLD_SLIME.bootsId && dmgType == DamageType.FALL) {
+        if (isFall && bootsType == CubeBossType.WORLD_SLIME.bootsId) {
             event.isCancelled = true
             if (!player.isSneaking && player.fallDistance > 1.5f) {
                 val bounceY = (player.fallDistance / 7.5).coerceIn(0.65, 2.4)
@@ -190,20 +204,15 @@ class CubeBossListener(
             return
         }
 
-        if (bootsType == CubeBossType.MAGMA_CORE.bootsId) {
-            if (dmgType == DamageType.HOT_FLOOR ||
-                dmgType == DamageType.IN_FIRE ||
-                dmgType == DamageType.ON_FIRE ||
-                dmgType == DamageType.CAMPFIRE
-            ) {
-                event.isCancelled = true
-                player.fireTicks = 0
-            }
+        if (isFireOrHotFloor && bootsType == CubeBossType.MAGMA_CORE.bootsId) {
+            event.isCancelled = true
+            player.fireTicks = 0
         }
     }
 
     @EventHandler(priority = EventPriority.NORMAL)
     fun onCubeBossDeath(event: EntityDeathEvent) {
+        if (manager.activeFights.isEmpty()) return
         val cube = event.entity as? AbstractCubeMob ?: return
         val fight = manager.getFightByEntity(cube) ?: return
 
@@ -235,8 +244,7 @@ class CubeBossListener(
         val cx = to.blockX
         val cy = to.blockY
         val cz = to.blockZ
-        val minY = world.minHeight
-        val maxY = world.maxHeight - 1
+        val by = (cy - 1).coerceIn(world.minHeight, world.maxHeight - 1)
         var convertedAny = false
 
         for (dx in -2..2) {
@@ -246,22 +254,20 @@ class CubeBossListener(
                 val bz = cz + dz
                 if (!world.isChunkLoaded(bx shr 4, bz shr 4)) continue
 
-                for (dy in -1..0) {
-                    val by = (cy + dy).coerceIn(minY, maxY)
-                    val b = world.getBlockAt(bx, by, bz)
-                    when (b.type) {
-                        Material.LAVA -> {
-                            b.type = Material.MAGMA_BLOCK
-                            convertedAny = true
-                            world.spawnParticle(Particle.LARGE_SMOKE, Location(world, bx + 0.5, by + 1.0, bz + 0.5), 2, 0.2, 0.1, 0.2, 0.0)
-                        }
-                        Material.WATER, Material.BUBBLE_COLUMN -> {
-                            b.type = Material.STONE
-                            convertedAny = true
-                            world.spawnParticle(Particle.LARGE_SMOKE, Location(world, bx + 0.5, by + 1.0, bz + 0.5), 2, 0.2, 0.1, 0.2, 0.0)
-                        }
-                        else -> {}
+                // Only convert blocks strictly beneath the player's feet (cy - 1) so swimming legs are never encased in stone
+                val b = world.getBlockAt(bx, by, bz)
+                when (b.type) {
+                    Material.LAVA -> {
+                        b.type = Material.MAGMA_BLOCK
+                        convertedAny = true
+                        world.spawnParticle(Particle.LARGE_SMOKE, Location(world, bx + 0.5, by + 1.0, bz + 0.5), 2, 0.2, 0.1, 0.2, 0.0)
                     }
+                    Material.WATER, Material.BUBBLE_COLUMN -> {
+                        b.type = Material.STONE
+                        convertedAny = true
+                        world.spawnParticle(Particle.LARGE_SMOKE, Location(world, bx + 0.5, by + 1.0, bz + 0.5), 2, 0.2, 0.1, 0.2, 0.0)
+                    }
+                    else -> {}
                 }
             }
         }

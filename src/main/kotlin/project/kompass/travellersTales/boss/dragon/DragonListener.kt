@@ -13,6 +13,8 @@ import org.bukkit.entity.ComplexEntityPart
 import org.bukkit.entity.DragonFireball
 import org.bukkit.entity.EnderCrystal
 import org.bukkit.entity.EnderDragon
+import org.bukkit.entity.Firework
+import org.bukkit.entity.Phantom
 import org.bukkit.entity.Player
 import org.bukkit.entity.Projectile
 import org.bukkit.event.EventHandler
@@ -24,6 +26,7 @@ import org.bukkit.event.entity.EnderDragonChangePhaseEvent
 import org.bukkit.event.entity.EntityDamageByEntityEvent
 import org.bukkit.event.entity.EntityDamageEvent
 import org.bukkit.event.entity.EntityDeathEvent
+import org.bukkit.event.entity.EntityRegainHealthEvent
 import org.bukkit.event.entity.EntitySpawnEvent
 import org.bukkit.event.entity.ProjectileHitEvent
 import org.bukkit.event.entity.ProjectileLaunchEvent
@@ -34,7 +37,6 @@ import org.bukkit.event.world.EntitiesLoadEvent
 import org.bukkit.persistence.PersistentDataType
 import project.kompass.travellersTales.TravellersTales
 import project.kompass.travellersTales.registry.MobKeys
-import project.kompass.travellersTales.util.BossKillTracker
 import project.kompass.travellersTales.util.mm
 import java.util.UUID
 
@@ -109,9 +111,8 @@ class DragonListener(
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onDragonPhaseChange(event: EnderDragonChangePhaseEvent) {
-        val dragon = event.entity
-        if (!manager.isRealDragon(dragon)) return
         val fight = manager.activeFight ?: return
+        val dragon = event.entity
         if (fight.dragonId != dragon.uniqueId || fight.hasDied) return
 
         if (event.newPhase == EnderDragon.Phase.FLY_TO_PORTAL ||
@@ -125,26 +126,42 @@ class DragonListener(
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onVanillaDragonFireballLaunch(event: ProjectileLaunchEvent) {
+        if (manager.activeFight == null) return
         val fireball = event.entity as? DragonFireball ?: return
-        if (fireball.world.environment != World.Environment.THE_END) return
-        if (manager.activeFight != null) {
+        if (fireball.world.environment == World.Environment.THE_END) {
             event.isCancelled = true
         }
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onVanillaDragonFireballSpawn(event: EntitySpawnEvent) {
+        if (manager.activeFight == null) return
         val fireball = event.entity as? DragonFireball ?: return
-        if (fireball.world.environment != World.Environment.THE_END) return
-        if (manager.activeFight != null) {
+        if (fireball.world.environment == World.Environment.THE_END) {
             event.isCancelled = true
         }
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    fun onDragonCrystalRegainHealth(event: EntityRegainHealthEvent) {
+        val fight = manager.activeFight ?: return
+        if (event.entity.uniqueId != fight.dragonId) return
+        if (event.regainReason == EntityRegainHealthEvent.RegainReason.ENDER_CRYSTAL) {
+            fight.healFromCrystal(event.amount)
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onProjectileHitDragon(event: ProjectileHitEvent) {
-        val projectile = event.entity
         val hitEntity = event.hitEntity ?: return
+
+        // Trigger Guard Phantom dive when hit by any Survival projectile
+        if (hitEntity is Phantom && "te_guard_phantom" in hitEntity.scoreboardTags) {
+            hitEntity.addScoreboardTag("te_phantom_hit")
+            val proj = event.entity
+            if (proj is AbstractArrow) proj.remove()
+            return
+        }
 
         val hitDragon: EnderDragon = when (hitEntity) {
             is EnderDragon -> hitEntity
@@ -154,6 +171,7 @@ class DragonListener(
 
         if (!manager.isRealDragon(hitDragon)) return
         val fight = manager.rebindOrRestoreDragon(hitDragon) ?: return
+        val projectile = event.entity
 
         if (fight.inTotemClimax) {
             event.isCancelled = true
@@ -202,16 +220,33 @@ class DragonListener(
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onDragonDamage(event: EntityDamageEvent) {
-        val dragon = event.entity as? EnderDragon ?: return
-        if (!manager.isRealDragon(dragon)) return
-        val fight = manager.rebindOrRestoreDragon(dragon) ?: return
+        val entity = event.entity
 
-        if (fight.isTotemAscending) {
+        // Trigger Guard Phantom dive on melee/indirect damage too while keeping it alive via Resistance 255
+        if (entity is Phantom && "te_guard_phantom" in entity.scoreboardTags) {
+            entity.addScoreboardTag("te_phantom_hit")
+            event.damage = 0.0
+            return
+        }
+
+        // Prevent visual Dragon fireworks from hurting anything
+        val byEntity = event as? EntityDamageByEntityEvent
+        if (byEntity?.damager is Firework &&
+            byEntity.damager.persistentDataContainer.has(MobKeys.WITHER_TEMP_ENTITY, PersistentDataType.BYTE)
+        ) {
             event.isCancelled = true
             return
         }
 
-        val byEntity = event as? EntityDamageByEntityEvent
+        val dragon = entity as? EnderDragon ?: return
+        if (!manager.isRealDragon(dragon)) return
+        val fight = manager.rebindOrRestoreDragon(dragon) ?: return
+
+        if (fight.hasDied || fight.isTotemAscending) {
+            event.isCancelled = true
+            return
+        }
+
         if (byEntity != null) {
             val damager = byEntity.damager
             if (damager == fight.dragon ||
@@ -282,6 +317,7 @@ class DragonListener(
         if (battle != null && battle.respawnPhase != DragonBattle.RespawnPhase.NONE) return
 
         Bukkit.getScheduler().runTask(plugin, Runnable {
+            manager.activeFight?.invalidateCrystalCache()
             val remaining = crystal.world.getEntitiesByClass(EnderCrystal::class.java).count { it.isValid && !it.isDead }
             if (remaining > 0) {
                 if (manager.config.crystalCounterActionbar) {
@@ -306,17 +342,6 @@ class DragonListener(
         val fight = manager.activeFight ?: return
         if (event.entity.uniqueId == fight.dragonId) {
             event.droppedExp = 0
-
-            val participants = HashSet<Player>()
-            event.entity.killer?.let { participants.add(it) }
-            val dLoc = event.entity.location
-            for (p in event.entity.world.players) {
-                if (p.location.distanceSquared(dLoc) <= 16384.0) {
-                    participants.add(p)
-                }
-            }
-            participants.forEach { BossKillTracker.recordBossKill(it, "ender_dragon") }
-
             fight.onDeath(event.entity.killer)
             manager.clearActiveFight(fight)
         }

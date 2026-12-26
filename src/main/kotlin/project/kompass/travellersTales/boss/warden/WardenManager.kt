@@ -6,12 +6,14 @@ import org.bukkit.entity.Pose
 import org.bukkit.entity.Warden
 import org.bukkit.event.entity.CreatureSpawnEvent
 import org.bukkit.persistence.PersistentDataType
+import org.bukkit.scheduler.BukkitTask
 import org.bukkit.util.Vector
 import project.kompass.travellersTales.TravellersTales
 import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.mm
 import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.floor
 
 class WardenManager(private val plugin: TravellersTales) {
 
@@ -19,6 +21,7 @@ class WardenManager(private val plugin: TravellersTales) {
         private set
 
     val activeFights = HashMap<UUID, ActiveWardenFight>()
+    private val emergeTasks = HashSet<BukkitTask>()
     private val offlinePendingRespawns = HashSet<UUID>()
     private val onlinePendingRespawnIds = HashSet<UUID>()
 
@@ -55,17 +58,20 @@ class WardenManager(private val plugin: TravellersTales) {
         world.playSound(location, Sound.BLOCK_SCULK_SHRIEKER_SHRIEK, SoundCategory.HOSTILE, 3.0f, 0.8f)
 
         val sculkData = Material.SCULK.createBlockData()
+        val particleLoc = location.clone().add(0.0, 0.5, 0.0)
         var tick = 0
-        var emergeTask: org.bukkit.scheduler.BukkitTask? = null
+        lateinit var emergeTask: BukkitTask
         emergeTask = Bukkit.getScheduler().runTaskTimer(plugin, Runnable {
             tick += 2
             if (!warden.isValid || tick > 60) {
-                emergeTask?.cancel()
+                emergeTask.cancel()
+                emergeTasks.remove(emergeTask)
                 return@Runnable
             }
             world.spawnParticle(Particle.BLOCK, location, 25, 0.6, 0.2, 0.6, sculkData)
-            world.spawnParticle(Particle.SCULK_CHARGE_POP, location.clone().add(0.0, 0.5, 0.0), 8, 0.5, 0.3, 0.5, 0.02)
+            world.spawnParticle(Particle.SCULK_CHARGE_POP, particleLoc, 8, 0.5, 0.3, 0.5, 0.02)
         }, 0L, 2L)
+        emergeTasks.add(emergeTask)
 
         // Command-summoned Warden immediately engages the summoner
         return registerWarden(warden, summonerId = summoner?.uniqueId, autoAggro = true)
@@ -165,8 +171,8 @@ class WardenManager(private val plugin: TravellersTales) {
             val cx = shriekerLoc.x + 0.5 + offset.x
             val cy = shriekerLoc.blockY + offset.y.toInt()
             val cz = shriekerLoc.z + 0.5 + offset.z
-            val bx = cx.toInt()
-            val bz = cz.toInt()
+            val bx = floor(cx).toInt()
+            val bz = floor(cz).toInt()
             if (!world.isChunkLoaded(bx shr 4, bz shr 4)) continue
 
             for (dy in 2 downTo -2) {
@@ -281,6 +287,8 @@ class WardenManager(private val plugin: TravellersTales) {
     }
 
     fun runFixRoutine() {
+        emergeTasks.toList().forEach { it.cancel() }
+        emergeTasks.clear()
         activeFights.values.toList().forEach { it.forceCleanup(killWarden = true) }
         activeFights.clear()
     }

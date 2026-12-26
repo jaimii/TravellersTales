@@ -225,10 +225,16 @@ class TravellerListener(private val manager: TravellerManager) : Listener {
             is Mannequin -> manager.getFight(damager)
             is Projectile -> (damager.shooter as? Mannequin)?.let { manager.getFight(it) }
             else -> null
-        } ?: manager.getFightHuntingPlayer(player.uniqueId)
+        }
 
         if (killerFight != null) {
             manager.handlePlayerKilledByTraveller(killerFight, player)
+            return
+        }
+
+        // If the hunted player died to an unrelated cause while hunted, retreat cleanly without applying the 5-day kill cooldown
+        manager.getFightHuntingPlayer(player.uniqueId)?.let { activeHunt ->
+            manager.handlePlayerEscaped(activeHunt)
         }
     }
 

@@ -3,10 +3,13 @@ package project.kompass.travellersTales.boss.wither
 import org.bukkit.Bukkit
 import org.bukkit.damage.DamageSource
 import org.bukkit.damage.DamageType
+import org.bukkit.entity.Blaze
 import org.bukkit.entity.Entity
+import org.bukkit.entity.PigZombie
 import org.bukkit.entity.Player
 import org.bukkit.entity.Projectile
 import org.bukkit.entity.Wither
+import org.bukkit.entity.WitherSkeleton
 import org.bukkit.event.EventHandler
 import org.bukkit.event.EventPriority
 import org.bukkit.event.Listener
@@ -105,18 +108,22 @@ class WitherListener(
     @EventHandler(priority = EventPriority.NORMAL)
     fun onEntityDeath(event: EntityDeathEvent) {
         val entity = event.entity
-        val pdc = entity.persistentDataContainer
+        if (entity !is Wither && entity !is WitherSkeleton && entity !is PigZombie && entity !is Blaze) {
+            return
+        }
 
-        if (pdc.has(MobKeys.WITHER_MINION, PersistentDataType.BYTE) ||
-            pdc.has(MobKeys.WITHER_ARCHER, PersistentDataType.BYTE)
-        ) {
+        val pdc = entity.persistentDataContainer
+        val isMinion = pdc.has(MobKeys.WITHER_MINION, PersistentDataType.BYTE)
+        val isArcher = pdc.has(MobKeys.WITHER_ARCHER, PersistentDataType.BYTE)
+
+        if (isMinion || isArcher) {
             event.drops.clear()
             event.droppedExp = 0
         }
 
         val fight = manager.activeFight ?: return
 
-        if (pdc.has(MobKeys.WITHER_MINION, PersistentDataType.BYTE)) {
+        if (isMinion) {
             val killer = entity.killer
             if (killer != null && fight.wither.isValid && fight.wither.health > 0.0 && !fight.inIntro && !fight.inMidpoint) {
                 val arrowSource = DamageSource.builder(DamageType.ARROW)

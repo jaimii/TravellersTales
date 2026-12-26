@@ -17,6 +17,7 @@ import org.bukkit.event.world.EntitiesUnloadEvent
 import org.bukkit.event.world.GenericGameEvent
 import org.bukkit.inventory.ItemStack
 import project.kompass.travellersTales.TravellersTales
+import project.kompass.travellersTales.util.BossKillTracker
 import project.kompass.travellersTales.util.ExperienceUtil
 import project.kompass.travellersTales.util.mm
 import java.util.UUID
@@ -53,6 +54,7 @@ class WardenListener(
 
     @EventHandler(priority = EventPriority.MONITOR)
     fun onEntitiesUnload(event: EntitiesUnloadEvent) {
+        if (manager.activeFights.isEmpty()) return
         for (entity in event.entities) {
             if (entity is Warden) {
                 val fight = manager.getFight(entity) ?: continue
@@ -102,6 +104,7 @@ class WardenListener(
      */
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onWardenAngerChange(event: WardenAngerChangeEvent) {
+        if (manager.activeFights.isEmpty()) return
         val warden = event.entity
         val fight = manager.getFight(warden) ?: return
         if (fight.hasEngagedTarget) return
@@ -177,6 +180,8 @@ class WardenListener(
         val bx = loc.blockX
         val by = loc.blockY
         val bz = loc.blockZ
+        if (!world.isChunkLoaded(bx shr 4, bz shr 4)) return false
+
         val minY = world.minHeight
         val maxY = world.maxHeight - 1
         val clampedY = by.coerceIn(minY, maxY)
@@ -202,6 +207,8 @@ class WardenListener(
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onWardenCombat(event: EntityDamageByEntityEvent) {
+        if (manager.activeFights.isEmpty()) return
+
         val damagedWarden = event.entity as? Warden
         if (damagedWarden != null) {
             val fight = manager.getFight(damagedWarden) ?: return
@@ -266,6 +273,7 @@ class WardenListener(
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun onWardenGeneralDamage(event: EntityDamageEvent) {
+        if (manager.activeFights.isEmpty()) return
         val warden = event.entity as? Warden ?: return
         val fight = manager.getFight(warden) ?: return
         fight.warden = warden
@@ -299,6 +307,7 @@ class WardenListener(
 
     @EventHandler(priority = EventPriority.NORMAL)
     fun onWardenDeath(event: EntityDeathEvent) {
+        if (manager.activeFights.isEmpty()) return
         val warden = event.entity as? Warden ?: return
         val fight = manager.getFight(warden) ?: return
 
@@ -314,7 +323,11 @@ class WardenListener(
                     participants.add(p)
                 }
             }
-            participants.forEach { manager.applyGracePeriod(it) }
+            participants.forEach {
+                manager.applyGracePeriod(it)
+                BossKillTracker.recordBossKill(it, "the_warden")
+                plugin.travellerManager.deferNaturalBossesForThreeDays(it)
+            }
 
             event.drops.clear()
             event.drops.add(ItemStack(Material.SCULK_CATALYST, 1))

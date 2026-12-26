@@ -48,11 +48,19 @@ data class TravellerConfig(
             val sleeplessDays = (spawnSec?.getInt("sleepless-days-required", 5) ?: 5).coerceAtLeast(1)
             val afkSeconds = (spawnSec?.getLong("afk-timeout-seconds", 120L) ?: 120L).coerceAtLeast(10L)
 
+            val barColor = BossBar.Color.entries.firstOrNull {
+                it.name.equals(barSec?.getString("color"), ignoreCase = true)
+            } ?: BossBar.Color.YELLOW
+
+            val barStyle = BossBar.Overlay.entries.firstOrNull {
+                it.name.equals(barSec?.getString("style"), ignoreCase = true)
+            } ?: BossBar.Overlay.NOTCHED_6
+
             val barSettings = BossBarSettings(
                 enabled = barSec?.getBoolean("enabled", true) ?: true,
                 title = barSec?.getString("title") ?: name,
-                color = BossBar.Color.YELLOW,
-                overlay = BossBar.Overlay.NOTCHED_6,
+                color = barColor,
+                overlay = barStyle,
                 flags = if (barSec?.getBoolean("darken-sky", true) != false) setOf(BossBar.Flag.DARKEN_SCREEN) else emptySet(),
                 radius = barSec?.getDouble("radius", 64.0) ?: 64.0
             )

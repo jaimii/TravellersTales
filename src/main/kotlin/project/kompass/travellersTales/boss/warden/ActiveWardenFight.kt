@@ -19,15 +19,16 @@ import org.bukkit.util.Vector
 import org.joml.AxisAngle4f
 import org.joml.Vector3f
 import project.kompass.travellersTales.TravellersTales
+import project.kompass.travellersTales.listener.MobDropProtectionListener
 import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.BossKillTracker
 import project.kompass.travellersTales.util.ExperienceUtil
 import project.kompass.travellersTales.util.mm
-import project.kompass.travellersTales.listener.MobDropProtectionListener
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -44,9 +45,16 @@ class ActiveWardenFight(
         get() = warden.world
 
     private val tasks = HashSet<BukkitTask>()
+    private val tempEntityIds = HashSet<UUID>()
+    private val jumpLockedPlayers = HashSet<UUID>()
     private var wardenTeam: Team? = null
     private val snareJumpLockKey = NamespacedKey(plugin, "warden_snare_jump_lock")
     private var isCleanedUp: Boolean = false
+
+    // Reusable scratch locations
+    private val scratchWardenLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchPlayerLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchLoc = Location(null, 0.0, 0.0, 0.0)
 
     var arenaCenter: Location = warden.location.clone()
         private set
@@ -179,11 +187,12 @@ class ActiveWardenFight(
             if (digCooldownTicks > 0) digCooldownTicks -= 20
             if (extendedBoomCooldownTicks > 0) extendedBoomCooldownTicks -= 20
 
-            val wLoc = warden.location
+            warden.getLocation(scratchWardenLoc)
             if (warden.world == arenaCenter.world &&
-                wLoc.distanceSquared(arenaCenter) > config.maxCombatDistanceSquared
+                scratchWardenLoc.distanceSquared(arenaCenter) > config.maxCombatDistanceSquared
             ) {
                 warden.teleport(arenaCenter)
+                warden.getLocation(scratchWardenLoc)
             }
 
             // Wait for vanilla sniffing / investigation to reach >= 80 anger on a PLAYER before engaging boss AI
@@ -206,7 +215,8 @@ class ActiveWardenFight(
             val minAnger = if (currentPhase == 3) 150 else 90
             for (player in world.players) {
                 if (!isValidCombatTarget(player)) continue
-                if (player.location.distanceSquared(wLoc) <= followSq) {
+                player.getLocation(scratchPlayerLoc)
+                if (scratchPlayerLoc.distanceSquared(scratchWardenLoc) <= followSq) {
                     if (warden.getAnger(player) < minAnger) {
                         warden.setAnger(player, minAnger)
                     }
@@ -218,7 +228,7 @@ class ActiveWardenFight(
             val target = resolvePrimaryTarget() ?: return@runTimer
             warden.target = target
             val tLoc = target.location
-            val distSq = wLoc.distanceSquared(tLoc)
+            val distSq = scratchWardenLoc.distanceSquared(tLoc)
             val maxBoomRange = 15.0 + config.sonicBoomExtraRange // 25.0 blocks
             val maxBoomRangeSq = maxBoomRange * maxBoomRange
 
@@ -228,7 +238,7 @@ class ActiveWardenFight(
                 return@runTimer
             }
 
-            val outOfBoomRange = distSq > maxBoomRangeSq || (abs(tLoc.y - wLoc.y) > 6.0 && !warden.hasLineOfSight(target))
+            val outOfBoomRange = distSq > maxBoomRangeSq || (abs(tLoc.y - scratchWardenLoc.y) > 6.0 && !warden.hasLineOfSight(target))
             if (outOfBoomRange && distSq > 25.0 && (System.currentTimeMillis() - lastCombatTimestamp) > 10000L) {
                 val path = warden.pathfinder.findPath(tLoc)
                 if (path == null) {
@@ -264,7 +274,8 @@ class ActiveWardenFight(
         // Phase 2+: Periodic Sculk Parasite Ambush every 12s (240 ticks) if fewer than 4 parasites are alive
         runTimer(240L, 240L) {
             if (isCleanedUp || !ensureLiveWarden() || currentPhase < 2 || isBusyWithSpecialAction()) return@runTimer
-            val activeParasites = warden.location.getNearbyEntitiesByType(Silverfish::class.java, 32.0)
+            warden.getLocation(scratchWardenLoc)
+            val activeParasites = scratchWardenLoc.getNearbyEntitiesByType(Silverfish::class.java, 32.0)
                 .count { it.isValid && it.health > 0.0 && it.persistentDataContainer.has(MobKeys.WARDEN_PARASITE, PersistentDataType.BYTE) }
             if (activeParasites < 4) {
                 val target = resolvePrimaryTarget() ?: return@runTimer
@@ -305,8 +316,10 @@ class ActiveWardenFight(
                 cancelTask(digParticleTask)
                 return@runTimer
             }
-            world.spawnParticle(Particle.BLOCK, warden.location, 25, 0.6, 0.2, 0.6, sculkData)
-            world.spawnParticle(Particle.SCULK_SOUL, warden.location.add(0.0, 0.5, 0.0), 6, 0.4, 0.3, 0.4, 0.02)
+            warden.getLocation(scratchWardenLoc)
+            world.spawnParticle(Particle.BLOCK, scratchWardenLoc, 25, 0.6, 0.2, 0.6, sculkData)
+            scratchWardenLoc.y += 0.5
+            world.spawnParticle(Particle.SCULK_SOUL, scratchWardenLoc, 6, 0.4, 0.3, 0.4, 0.02)
         }
 
         runLater(30L) {
@@ -345,21 +358,32 @@ class ActiveWardenFight(
 
         try {
             lastCombatTimestamp = System.currentTimeMillis()
-            val origin = warden.location.clone().add(0.0, 1.6, 0.0)
-            val a = origin.toVector()
-            val dir = targetLocation.toVector().subtract(a)
-            if (dir.lengthSquared() < 1e-4) return
-            dir.normalize()
+            warden.getLocation(scratchWardenLoc)
+            val ax = scratchWardenLoc.x
+            val ay = scratchWardenLoc.y + 1.6
+            val az = scratchWardenLoc.z
+
+            val dx = targetLocation.x - ax
+            val dy = targetLocation.y - ay
+            val dz = targetLocation.z - az
+            val lenSq = dx * dx + dy * dy + dz * dz
+            if (lenSq < 1e-4) return
+            val invLen = 1.0 / sqrt(lenSq)
+            val dirX = dx * invLen
+            val dirY = dy * invLen
+            val dirZ = dz * invLen
 
             val totalLength = 15.0 + config.sonicBoomExtraRange
-            val rayEnd = origin.clone().add(dir.clone().multiply(totalLength))
-            val b = rayEnd.toVector()
+            val bx = ax + dirX * totalLength
+            val by = ay + dirY * totalLength
+            val bz = az + dirZ * totalLength
 
+            scratchLoc.world = world
             val steps = totalLength.toInt()
             for (i in 1..steps) {
                 if (i > 15 || includePrimaryTargetDamage) {
-                    val point = origin.clone().add(dir.clone().multiply(i.toDouble()))
-                    world.spawnParticle(Particle.SONIC_BOOM, point, 1, 0.0, 0.0, 0.0, 0.0)
+                    scratchLoc.set(ax + dirX * i, ay + dirY * i, az + dirZ * i)
+                    world.spawnParticle(Particle.SONIC_BOOM, scratchLoc, 1, 0.0, 0.0, 0.0, 0.0)
                 }
             }
 
@@ -367,25 +391,32 @@ class ActiveWardenFight(
                 .withCausingEntity(warden)
                 .withDirectEntity(warden)
                 .build()
-            val flatPush = dir.clone().setY(0.0).apply {
-                if (lengthSquared() > 1e-4) normalize().multiply(1.1)
-                y = 0.4
+
+            val horizSq = dirX * dirX + dirZ * dirZ
+            val flatPush = if (horizSq > 1e-4) {
+                val invH = 1.0 / sqrt(horizSq)
+                Vector(dirX * invH * 1.1, 0.4, dirZ * invH * 1.1)
+            } else {
+                Vector(0.0, 0.4, 0.0)
             }
 
+            scratchLoc.set(ax, ay, az)
             val currentTarget = warden.target
-            for (entity in origin.getNearbyLivingEntities(totalLength + 2.0)) {
+            for (entity in scratchLoc.getNearbyLivingEntities(totalLength + 2.0)) {
                 if (entity.uniqueId == wardenId) continue
                 if (entity.persistentDataContainer.has(MobKeys.WARDEN_PARASITE, PersistentDataType.BYTE)) continue
 
-                val eMid = entity.location.add(0.0, entity.height * 0.5, 0.0).toVector()
-                val eFeet = entity.location.toVector()
+                entity.getLocation(scratchPlayerLoc)
+                val ex = scratchPlayerLoc.x
+                val ey = scratchPlayerLoc.y
+                val ez = scratchPlayerLoc.z
                 val segDistSq = min(
-                    pointToSegmentDistanceSquared(eMid, a, b),
-                    pointToSegmentDistanceSquared(eFeet, a, b)
+                    pointToSegmentDistanceSquared(ex, ey + entity.height * 0.5, ez, ax, ay, az, bx, by, bz),
+                    pointToSegmentDistanceSquared(ex, ey, ez, ax, ay, az, bx, by, bz)
                 )
                 if (segDistSq > 2.56) continue
 
-                val projDist = eMid.clone().subtract(a).dot(dir)
+                val projDist = (ex - ax) * dirX + ((ey + entity.height * 0.5) - ay) * dirY + (ez - az) * dirZ
                 if (!includePrimaryTargetDamage && entity == currentTarget && projDist <= 15.0) continue
 
                 entity.damage(10.0, sonicSource)
@@ -424,11 +455,12 @@ class ActiveWardenFight(
             color = config.bossBar.phase2Color
         )
 
-        val wLoc = warden.location
-        world.playSound(wLoc, Sound.ENTITY_WARDEN_ROAR, SoundCategory.HOSTILE, 5f, 1f)
+        warden.getLocation(scratchWardenLoc)
+        world.playSound(scratchWardenLoc, Sound.ENTITY_WARDEN_ROAR, SoundCategory.HOSTILE, 5f, 1f)
         val darknessRadiusSq = config.darknessRadius * config.darknessRadius
         for (player in world.players) {
-            if (player.location.distanceSquared(wLoc) <= darknessRadiusSq) {
+            player.getLocation(scratchPlayerLoc)
+            if (scratchPlayerLoc.distanceSquared(scratchWardenLoc) <= darknessRadiusSq) {
                 player.addPotionEffect(PotionEffect(PotionEffectType.DARKNESS, 200, 0, false, false, true))
             }
         }
@@ -494,41 +526,58 @@ class ActiveWardenFight(
                     AxisAngle4f(0f, 0f, 1f, 0f)
                 )
             }
+            val displayId = display.uniqueId
+            tempEntityIds.add(displayId)
 
             world.playSound(point, Sound.BLOCK_SCULK_PLACE, SoundCategory.BLOCKS, 1.2f, 1.2f)
             world.spawnParticle(Particle.SCULK_CHARGE_POP, point.clone().add(0.0, 0.5, 0.0), 6, 0.2, 0.2, 0.2, 0.02)
 
             for (player in world.players) {
-                if (isValidCombatTarget(player) && player.location.distanceSquared(point) <= 1.96) {
+                if (!isValidCombatTarget(player)) continue
+                player.getLocation(scratchPlayerLoc)
+                if (scratchPlayerLoc.distanceSquared(point) <= 1.96) {
                     player.addPotionEffect(
                         PotionEffect(PotionEffectType.SLOWNESS, config.snareDurationTicks, 9, false, true, true)
                     )
                     applyJumpLock(player, config.snareDurationTicks)
-                    world.playSound(player.location, Sound.BLOCK_SCULK_SHRIEKER_SHRIEK, SoundCategory.HOSTILE, 1.2f, 1.5f)
+                    world.playSound(scratchPlayerLoc, Sound.BLOCK_SCULK_SHRIEKER_SHRIEK, SoundCategory.HOSTILE, 1.2f, 1.5f)
                 }
             }
 
-            runLater(25L) { if (display.isValid) display.remove() }
+            runLater(25L) {
+                tempEntityIds.remove(displayId)
+                if (display.isValid) display.remove()
+            }
             step++
         }
     }
 
     private fun applyJumpLock(player: Player, durationTicks: Int) {
+        val playerId = player.uniqueId
         val jumpAttr = player.getAttribute(Attribute.JUMP_STRENGTH) ?: return
         jumpAttr.getModifier(snareJumpLockKey)?.let { jumpAttr.removeModifier(it) }
         jumpAttr.addModifier(
             AttributeModifier(snareJumpLockKey, -1.0, AttributeModifier.Operation.MULTIPLY_SCALAR_1)
         )
+        jumpLockedPlayers.add(playerId)
         player.velocity = Vector(0.0, player.velocity.y.coerceAtMost(0.0), 0.0)
 
         Bukkit.getScheduler().runTaskLater(plugin, Runnable {
-            player.getAttribute(Attribute.JUMP_STRENGTH)?.getModifier(snareJumpLockKey)?.let { mod ->
-                player.getAttribute(Attribute.JUMP_STRENGTH)?.removeModifier(mod)
+            jumpLockedPlayers.remove(playerId)
+            val livePlayer = Bukkit.getPlayer(playerId) ?: return@Runnable
+            livePlayer.getAttribute(Attribute.JUMP_STRENGTH)?.let { attr ->
+                attr.getModifier(snareJumpLockKey)?.let { attr.removeModifier(it) }
             }
         }, durationTicks.toLong())
     }
 
     private fun clearAllJumpLocks() {
+        for (playerId in jumpLockedPlayers) {
+            Bukkit.getPlayer(playerId)?.getAttribute(Attribute.JUMP_STRENGTH)?.let { attr ->
+                attr.getModifier(snareJumpLockKey)?.let { attr.removeModifier(it) }
+            }
+        }
+        jumpLockedPlayers.clear()
         Bukkit.getOnlinePlayers().forEach { player ->
             val jumpAttr = player.getAttribute(Attribute.JUMP_STRENGTH) ?: return@forEach
             jumpAttr.getModifier(snareJumpLockKey)?.let { jumpAttr.removeModifier(it) }
@@ -544,32 +593,34 @@ class ActiveWardenFight(
         val nearestTarget = resolvePrimaryTarget()
         val spawnLoc = location.clone().add(0.0, 0.2, 0.0)
         repeat(2) {
-            world.spawn(spawnLoc, Silverfish::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM) { sf ->
-                sf.persistentDataContainer.set(MobKeys.WARDEN_PARASITE, PersistentDataType.BYTE, 1)
-                sf.persistentDataContainer.set(MobKeys.WARDEN_TEMP_ENTITY, PersistentDataType.BYTE, 1)
-                sf.customName(config.parasiteName.mm())
-                sf.isCustomNameVisible = true
-                sf.isGlowing = true
-                sf.addPotionEffect(PotionEffect(PotionEffectType.SPEED, PotionEffect.INFINITE_DURATION, 1, false, false))
-                wardenTeam?.addEntity(sf)
+            val sf = world.spawn(spawnLoc, Silverfish::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM) { s ->
+                s.persistentDataContainer.set(MobKeys.WARDEN_PARASITE, PersistentDataType.BYTE, 1)
+                s.persistentDataContainer.set(MobKeys.WARDEN_TEMP_ENTITY, PersistentDataType.BYTE, 1)
+                s.customName(config.parasiteName.mm())
+                s.isCustomNameVisible = true
+                s.isGlowing = true
+                s.addPotionEffect(PotionEffect(PotionEffectType.SPEED, PotionEffect.INFINITE_DURATION, 1, false, false))
+                wardenTeam?.addEntity(s)
                 if (nearestTarget != null) {
-                    sf.target = nearestTarget
+                    s.target = nearestTarget
                 }
             }
+            tempEntityIds.add(sf.uniqueId)
         }
         world.playSound(location, Sound.BLOCK_SCULK_CATALYST_BLOOM, SoundCategory.HOSTILE, 2.0f, 1.2f)
         world.spawnParticle(Particle.SCULK_CHARGE_POP, location.clone().add(0.0, 0.4, 0.0), 20, 0.4, 0.2, 0.4, 0.03)
     }
 
     private fun tickVibrationBeacons() {
-        val wLoc = warden.location
+        warden.getLocation(scratchWardenLoc)
         val followSq = config.followRange * config.followRange
         var nearestPlayer: Player? = null
         var bestDistSq = followSq
 
         for (p in world.players) {
             if (!isValidCombatTarget(p)) continue
-            val dSq = p.location.distanceSquared(wLoc)
+            p.getLocation(scratchPlayerLoc)
+            val dSq = scratchPlayerLoc.distanceSquared(scratchWardenLoc)
             if (dSq <= bestDistSq) {
                 bestDistSq = dSq
                 nearestPlayer = p
@@ -577,7 +628,7 @@ class ActiveWardenFight(
         }
         val targetPlayer = nearestPlayer ?: return
 
-        val parasites = wLoc.getNearbyEntitiesByType(Silverfish::class.java, config.vibrationBeaconRadius)
+        val parasites = scratchWardenLoc.getNearbyEntitiesByType(Silverfish::class.java, config.vibrationBeaconRadius)
             .filter { it.isValid && it.health > 0.0 && it.persistentDataContainer.has(MobKeys.WARDEN_PARASITE, PersistentDataType.BYTE) }
 
         if (parasites.isEmpty()) return
@@ -585,9 +636,11 @@ class ActiveWardenFight(
         val vibrationData = Vibration(Vibration.Destination.EntityDestination(warden), 20)
         for (silverfish in parasites) {
             warden.increaseAnger(targetPlayer, 30)
+            silverfish.getLocation(scratchLoc)
+            scratchLoc.y += 0.3
             world.spawnParticle(
                 Particle.VIBRATION,
-                silverfish.location.add(0.0, 0.3, 0.0),
+                scratchLoc,
                 1, 0.0, 0.0, 0.0, 0.0,
                 vibrationData
             )
@@ -615,7 +668,6 @@ class ActiveWardenFight(
             .withCausingEntity(warden)
             .withDirectEntity(warden)
             .build()
-        val scratch = origin.clone()
         val ox = origin.x
         val oy = origin.y + 0.2
         val oz = origin.z
@@ -631,28 +683,29 @@ class ActiveWardenFight(
 
             val radius = 1.0 + (tick - 1) * (15.0 / 19.0)
             val points = (radius * 8).toInt().coerceAtLeast(16)
+            scratchLoc.world = world
 
             for (i in 0 until points) {
                 val angle = 2.0 * PI * i / points
-                scratch.set(ox + cos(angle) * radius, oy, oz + sin(angle) * radius)
-                world.spawnParticle(Particle.SCULK_CHARGE_POP, scratch, 1, 0.0, 0.0, 0.0, 0.0)
+                scratchLoc.set(ox + cos(angle) * radius, oy, oz + sin(angle) * radius)
+                world.spawnParticle(Particle.SCULK_CHARGE_POP, scratchLoc, 1, 0.0, 0.0, 0.0, 0.0)
             }
 
             for (player in world.players) {
                 if (!isValidCombatTarget(player) || player.uniqueId in hitPlayersThisWave) continue
-                val pLoc = player.location
-                val dx = pLoc.x - ox
-                val dz = pLoc.z - oz
+                player.getLocation(scratchPlayerLoc)
+                val dx = scratchPlayerLoc.x - ox
+                val dz = scratchPlayerLoc.z - oz
                 val horizDist = sqrt(dx * dx + dz * dz)
-                val vertDist = abs(pLoc.y - origin.y)
+                val vertDist = abs(scratchPlayerLoc.y - origin.y)
 
                 if (abs(horizDist - radius) <= 0.8 && vertDist <= 1.5 && player.velocity.y <= 0.0) {
                     hitPlayersThisWave.add(player.uniqueId)
                     player.damage(config.seismicEchoDamage, dmgSource)
 
-                    val kbDir = pLoc.toVector().subtract(origin.toVector()).setY(0.0)
-                    if (kbDir.lengthSquared() > 1e-4) kbDir.normalize()
-                    player.velocity = kbDir.multiply(1.1).setY(0.45)
+                    val kb = Vector(dx, 0.0, dz)
+                    if (kb.lengthSquared() > 1e-4) kb.normalize()
+                    player.velocity = kb.multiply(1.1).setY(0.45)
                 }
             }
         }
@@ -684,8 +737,10 @@ class ActiveWardenFight(
                     40 -> 1.3f
                     else -> 1.8f
                 }
-                world.playSound(warden.location, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 4f, pitch)
-                spawnChestFlameRing(warden.location.clone().add(0.0, 1.5, 0.0), 1.4)
+                warden.getLocation(scratchWardenLoc)
+                world.playSound(scratchWardenLoc, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 4f, pitch)
+                scratchWardenLoc.y += 1.5
+                spawnChestFlameRing(scratchWardenLoc, 1.4)
             }
 
             parryWindow = tick in 50..65
@@ -746,9 +801,11 @@ class ActiveWardenFight(
             .withDirectEntity(warden)
             .build()
 
-        val wLoc = warden.location
+        warden.getLocation(scratchWardenLoc)
         for (player in world.players) {
-            if (isValidCombatTarget(player) && player.location.distanceSquared(wLoc) <= 1024.0 && warden.hasLineOfSight(player)) {
+            if (!isValidCombatTarget(player)) continue
+            player.getLocation(scratchPlayerLoc)
+            if (scratchPlayerLoc.distanceSquared(scratchWardenLoc) <= 1024.0 && warden.hasLineOfSight(player)) {
                 world.spawnParticle(Particle.SONIC_BOOM, player.eyeLocation, 2, 0.2, 0.2, 0.2, 0.0)
                 player.damage(config.parryPunishDamage, punishSource)
             }
@@ -772,16 +829,18 @@ class ActiveWardenFight(
         val participants = HashSet<Player>()
         killer?.let { participants.add(it) }
         summonerId?.let { id -> Bukkit.getPlayer(id)?.let { participants.add(it) } }
-        val wLoc = warden.location
+        warden.getLocation(scratchWardenLoc)
         val followSq = config.followRange * config.followRange
         for (p in world.players) {
-            if (p.location.distanceSquared(wLoc) <= followSq) {
+            p.getLocation(scratchPlayerLoc)
+            if (scratchPlayerLoc.distanceSquared(scratchWardenLoc) <= followSq) {
                 participants.add(p)
             }
         }
         participants.forEach {
             plugin.wardenManager.applyGracePeriod(it)
             BossKillTracker.recordBossKill(it, "the_warden")
+            plugin.travellerManager.deferNaturalBossesForThreeDays(it)
         }
 
         warden.clearActivePotionEffects()
@@ -812,30 +871,37 @@ class ActiveWardenFight(
             }
 
             warden.pose = Pose.ROARING
-            val currentChest = warden.location.add(0.0, 1.5, 0.0)
-            lastChestLoc = currentChest.clone()
+            warden.getLocation(scratchWardenLoc)
+            val cx = scratchWardenLoc.x
+            val cy = scratchWardenLoc.y + 1.5
+            val cz = scratchWardenLoc.z
+            lastChestLoc.set(cx, cy, cz)
 
             when (tick) {
-                10 -> world.playSound(currentChest, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 4f, 0.6f)
-                25 -> world.playSound(currentChest, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 4f, 0.9f)
-                38 -> world.playSound(currentChest, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 4f, 1.3f)
-                48 -> world.playSound(currentChest, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 4f, 1.7f)
-                55 -> world.playSound(currentChest, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 5f, 2.0f)
+                10 -> world.playSound(lastChestLoc, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 4f, 0.6f)
+                25 -> world.playSound(lastChestLoc, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 4f, 0.9f)
+                38 -> world.playSound(lastChestLoc, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 4f, 1.3f)
+                48 -> world.playSound(lastChestLoc, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 4f, 1.7f)
+                55 -> world.playSound(lastChestLoc, Sound.ENTITY_WARDEN_HEARTBEAT, SoundCategory.HOSTILE, 5f, 2.0f)
             }
 
             val angle1 = tick * 0.45
             val angle2 = angle1 + PI
             val spiralRadius = 0.4 + (tick / 60.0) * 1.4
-            val p1 = currentChest.clone().add(cos(angle1) * spiralRadius, (tick / 60.0) * 0.8, sin(angle1) * spiralRadius)
-            val p2 = currentChest.clone().add(cos(angle2) * spiralRadius, (tick / 60.0) * 0.8, sin(angle2) * spiralRadius)
+            val yLift = (tick / 60.0) * 0.8
 
-            world.spawnParticle(Particle.SCULK_SOUL, p1, 3, 0.15, 0.15, 0.15, 0.04)
-            world.spawnParticle(Particle.SOUL, p2, 3, 0.15, 0.15, 0.15, 0.04)
-            world.spawnParticle(Particle.SOUL_FIRE_FLAME, currentChest, 4, 0.4, 0.5, 0.4, 0.05)
-            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, currentChest, 5, 0.5, 0.6, 0.5, 0.0, soulCyanTransition)
+            scratchLoc.world = world
+            scratchLoc.set(cx + cos(angle1) * spiralRadius, cy + yLift, cz + sin(angle1) * spiralRadius)
+            world.spawnParticle(Particle.SCULK_SOUL, scratchLoc, 3, 0.15, 0.15, 0.15, 0.04)
+
+            scratchLoc.set(cx + cos(angle2) * spiralRadius, cy + yLift, cz + sin(angle2) * spiralRadius)
+            world.spawnParticle(Particle.SOUL, scratchLoc, 3, 0.15, 0.15, 0.15, 0.04)
+
+            world.spawnParticle(Particle.SOUL_FIRE_FLAME, lastChestLoc, 4, 0.4, 0.5, 0.4, 0.05)
+            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, lastChestLoc, 5, 0.5, 0.6, 0.5, 0.0, soulCyanTransition)
 
             if (tick % 4 == 0) {
-                world.playSound(currentChest, Sound.PARTICLE_SOUL_ESCAPE, SoundCategory.HOSTILE, 3.0f, 0.6f + (tick / 60.0f))
+                world.playSound(lastChestLoc, Sound.PARTICLE_SOUL_ESCAPE, SoundCategory.HOSTILE, 3.0f, 0.6f + (tick / 60.0f))
             }
         }
     }
@@ -918,43 +984,46 @@ class ActiveWardenFight(
     }
 
     private fun purgeTempEntities() {
-        for (bd in world.getEntitiesByClass(BlockDisplay::class.java)) {
-            if (bd.persistentDataContainer.has(MobKeys.WARDEN_TEMP_ENTITY, PersistentDataType.BYTE)) {
-                bd.remove()
-            }
+        for (id in tempEntityIds) {
+            Bukkit.getEntity(id)?.remove()
         }
-        for (sf in world.getEntitiesByClass(Silverfish::class.java)) {
-            if (sf.persistentDataContainer.has(MobKeys.WARDEN_TEMP_ENTITY, PersistentDataType.BYTE)) {
-                sf.remove()
-            }
-        }
+        tempEntityIds.clear()
     }
 
     private fun spawnChestFlameRing(center: Location, radius: Double) {
-        val scratch = center.clone()
+        scratchLoc.world = world
         val cx = center.x
         val cy = center.y
         val cz = center.z
         for (i in 0 until 24) {
             val angle = 2.0 * PI * i / 24
-            scratch.set(cx + cos(angle) * radius, cy, cz + sin(angle) * radius)
-            world.spawnParticle(Particle.SOUL_FIRE_FLAME, scratch, 2, 0.05, 0.05, 0.05, 0.01)
+            scratchLoc.set(cx + cos(angle) * radius, cy, cz + sin(angle) * radius)
+            world.spawnParticle(Particle.SOUL_FIRE_FLAME, scratchLoc, 2, 0.05, 0.05, 0.05, 0.01)
         }
     }
 
-    private fun pointToSegmentDistanceSquared(p: Vector, a: Vector, b: Vector): Double {
-        val abX = b.x - a.x
-        val abY = b.y - a.y
-        val abZ = b.z - a.z
+    private fun pointToSegmentDistanceSquared(
+        px: Double, py: Double, pz: Double,
+        ax: Double, ay: Double, az: Double,
+        bx: Double, by: Double, bz: Double
+    ): Double {
+        val abX = bx - ax
+        val abY = by - ay
+        val abZ = bz - az
         val abLenSq = abX * abX + abY * abY + abZ * abZ
-        if (abLenSq < 1e-6) return p.distanceSquared(a)
-        val apX = p.x - a.x
-        val apY = p.y - a.y
-        val apZ = p.z - a.z
+        if (abLenSq < 1e-6) {
+            val dx = px - ax
+            val dy = py - ay
+            val dz = pz - az
+            return dx * dx + dy * dy + dz * dz
+        }
+        val apX = px - ax
+        val apY = py - ay
+        val apZ = pz - az
         val t = ((apX * abX + apY * abY + apZ * abZ) / abLenSq).coerceIn(0.0, 1.0)
-        val dx = p.x - (a.x + abX * t)
-        val dy = p.y - (a.y + abY * t)
-        val dz = p.z - (a.z + abZ * t)
+        val dx = px - (ax + abX * t)
+        val dy = py - (ay + abY * t)
+        val dz = pz - (az + abZ * t)
         return dx * dx + dy * dy + dz * dz
     }
 
@@ -965,14 +1034,15 @@ class ActiveWardenFight(
         }
         if (!hasEngagedTarget) return null
 
-        val wLoc = warden.location
+        warden.getLocation(scratchWardenLoc)
         val followSq = config.followRange * config.followRange
         var nearest: Player? = null
         var bestDistSq = followSq
 
         for (p in world.players) {
             if (!isValidCombatTarget(p)) continue
-            val dSq = p.location.distanceSquared(wLoc)
+            p.getLocation(scratchPlayerLoc)
+            val dSq = scratchPlayerLoc.distanceSquared(scratchWardenLoc)
             if (dSq <= bestDistSq) {
                 bestDistSq = dSq
                 nearest = p
@@ -999,8 +1069,8 @@ class ActiveWardenFight(
             1.5 to 1.5, -1.5 to -1.5
         )
         for ((ox, oz) in offsets) {
-            val bx = (targetLoc.x + ox).toInt()
-            val bz = (targetLoc.z + oz).toInt()
+            val bx = floor(targetLoc.x + ox).toInt()
+            val bz = floor(targetLoc.z + oz).toInt()
             if (!world.isChunkLoaded(bx shr 4, bz shr 4)) continue
 
             val ground = world.getBlockAt(bx, baseY - 1, bz)

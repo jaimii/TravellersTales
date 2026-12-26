@@ -71,15 +71,23 @@ data class WardenConfig(
                 rawP3Title
             }
 
+            val barColor = BossBar.Color.entries.firstOrNull {
+                it.name.equals(barSec?.getString("color"), ignoreCase = true)
+            } ?: BossBar.Color.BLUE
+
+            val barStyle = BossBar.Overlay.entries.firstOrNull {
+                it.name.equals(barSec?.getString("style"), ignoreCase = true)
+            } ?: BossBar.Overlay.NOTCHED_20
+
             val barSettings = BossBarSettings(
                 enabled = barSec?.getBoolean("enabled", true) ?: true,
                 title = title,
                 phase2Title = p2Title,
                 enragedTitle = p3Title,
-                color = BossBar.Color.BLUE,
-                phase2Color = BossBar.Color.BLUE,
-                enragedColor = BossBar.Color.BLUE,
-                overlay = BossBar.Overlay.NOTCHED_20,
+                color = barColor,
+                phase2Color = barColor,
+                enragedColor = barColor,
+                overlay = barStyle,
                 flags = if (barSec?.getBoolean("darken-sky", true) != false) setOf(BossBar.Flag.DARKEN_SCREEN) else emptySet(),
                 radius = barSec?.getDouble("radius", 128.0) ?: 128.0
             )

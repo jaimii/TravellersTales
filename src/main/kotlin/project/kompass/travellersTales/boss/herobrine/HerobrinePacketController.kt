@@ -10,6 +10,8 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPl
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.format.NamedTextColor
 import org.bukkit.Bukkit
+import org.bukkit.Location
+import org.bukkit.World
 import org.bukkit.entity.Player
 import java.util.EnumSet
 import java.util.UUID
@@ -30,7 +32,7 @@ object HerobrinePacketController {
 
         val playerInfo = WrapperPlayServerPlayerInfoUpdate.PlayerInfo(
             profile,
-            true, // listed = true so Herobrine appears on the playerlist!
+            true,
             0,
             GameMode.SURVIVAL,
             displayName,
@@ -70,14 +72,51 @@ object HerobrinePacketController {
      * Sends smooth head-look and body rotation packets for the Mannequin entity ID.
      */
     fun broadcastHeadRotation(entityId: Int, viewers: Collection<Player>, yaw: Float, pitch: Float) {
-        if (!isPacketEventsAvailable()) return
+        if (!isPacketEventsAvailable() || viewers.isEmpty()) return
         val rotationPacket = WrapperPlayServerEntityRotation(entityId, yaw, pitch, true)
         val headPacket = WrapperPlayServerEntityHeadLook(entityId, yaw)
+        val pm = PacketEvents.getAPI().playerManager
 
         for (viewer in viewers) {
             if (viewer.isOnline) {
-                PacketEvents.getAPI().playerManager.sendPacket(viewer, rotationPacket)
-                PacketEvents.getAPI().playerManager.sendPacket(viewer, headPacket)
+                pm.sendPacket(viewer, rotationPacket)
+                pm.sendPacket(viewer, headPacket)
+            }
+        }
+    }
+
+    /**
+     * Zero-allocation nearby head-look and body rotation broadcast within [radiusSq].
+     */
+    fun broadcastHeadRotationNearby(
+        entityId: Int,
+        world: World,
+        cx: Double,
+        cy: Double,
+        cz: Double,
+        radiusSq: Double,
+        yaw: Float,
+        pitch: Float,
+        scratchLoc: Location
+    ) {
+        if (!isPacketEventsAvailable()) return
+        var rotationPacket: WrapperPlayServerEntityRotation? = null
+        var headPacket: WrapperPlayServerEntityHeadLook? = null
+        val pm = PacketEvents.getAPI().playerManager
+
+        for (viewer in world.players) {
+            if (!viewer.isOnline) continue
+            viewer.getLocation(scratchLoc)
+            val dx = scratchLoc.x - cx
+            val dy = scratchLoc.y - cy
+            val dz = scratchLoc.z - cz
+            if ((dx * dx + dy * dy + dz * dz) <= radiusSq) {
+                if (rotationPacket == null) {
+                    rotationPacket = WrapperPlayServerEntityRotation(entityId, yaw, pitch, true)
+                    headPacket = WrapperPlayServerEntityHeadLook(entityId, yaw)
+                }
+                pm.sendPacket(viewer, rotationPacket)
+                pm.sendPacket(viewer, headPacket!!)
             }
         }
     }

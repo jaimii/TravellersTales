@@ -2,7 +2,13 @@ package project.kompass.travellersTales
 
 import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents
 import org.bukkit.Bukkit
+import org.bukkit.NamespacedKey
+import org.bukkit.attribute.Attribute
 import org.bukkit.entity.*
+import org.bukkit.event.EventHandler
+import org.bukkit.event.EventPriority
+import org.bukkit.event.Listener
+import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.persistence.PersistentDataType
 import org.bukkit.plugin.java.JavaPlugin
 import project.kompass.travellersTales.boss.bar.BossBarManager
@@ -24,8 +30,8 @@ import project.kompass.travellersTales.boss.wither.WitherListener
 import project.kompass.travellersTales.boss.wither.WitherManager
 import project.kompass.travellersTales.command.TravellersTalesCommand
 import project.kompass.travellersTales.listener.BossWeaponResistanceListener
-import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.listener.MobDropProtectionListener
+import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.mm
 
 class TravellersTales : JavaPlugin() {
@@ -105,8 +111,9 @@ class TravellersTales : JavaPlugin() {
         herobrineManager = HerobrineManager(this)
         server.pluginManager.registerEvents(HerobrineListener(this, herobrineManager), this)
 
-        // 10. Mob drop protection listener
+        // 10. Mob drop protection & disconnect debuff safety cleanup
         server.pluginManager.registerEvents(MobDropProtectionListener(), this)
+        registerJoinDebuffCleanup()
 
         // 11. Register ONLY the central /travellerstales (/trt) command
         lifecycleManager.registerEventHandler(LifecycleEvents.COMMANDS) { event ->
@@ -132,6 +139,29 @@ class TravellersTales : JavaPlugin() {
         dreadnoughtManager.reloadConfig()
         cubeBossManager.reloadConfig()
         herobrineManager.reloadConfig()
+    }
+
+    /**
+     * Strips temporary boss attribute modifiers (jump locks / gravity pull) if a player
+     * disconnected mid-debuff before the scheduled removal task ran.
+     */
+    private fun registerJoinDebuffCleanup() {
+        val wardenJumpKey = NamespacedKey(this, "warden_snare_jump_lock")
+        val herobrineJumpKey = NamespacedKey(this, "herobrine_stun_jump_lock")
+
+        server.pluginManager.registerEvents(object : Listener {
+            @EventHandler(priority = EventPriority.MONITOR)
+            fun onPlayerJoin(event: PlayerJoinEvent) {
+                val player = event.player
+                player.getAttribute(Attribute.GRAVITY)?.let { grav ->
+                    grav.getModifier(MobKeys.GRAVITY_MODIFIER)?.let { grav.removeModifier(it) }
+                }
+                player.getAttribute(Attribute.JUMP_STRENGTH)?.let { jump ->
+                    jump.getModifier(wardenJumpKey)?.let { jump.removeModifier(it) }
+                    jump.getModifier(herobrineJumpKey)?.let { jump.removeModifier(it) }
+                }
+            }
+        }, this)
     }
 
     private fun cleanupOrphansOnStartup() {
@@ -162,7 +192,7 @@ class TravellersTales : JavaPlugin() {
                 }
             }
 
-            // Purge any orphaned temp/projectile boss entities
+            // Purge any orphaned temp/projectile/decoy boss entities (including Guardian & decoy EnderDragon)
             for (ent in world.getEntitiesByClasses(
                 ArmorStand::class.java,
                 BlockDisplay::class.java,
@@ -171,7 +201,9 @@ class TravellersTales : JavaPlugin() {
                 WitherSkull::class.java,
                 WindCharge::class.java,
                 ItemDisplay::class.java,
-                Phantom::class.java
+                Phantom::class.java,
+                Guardian::class.java,
+                EnderDragon::class.java
             )) {
                 val pdc = ent.persistentDataContainer
                 if (pdc.has(MobKeys.WITHER_TEMP_ENTITY, PersistentDataType.BYTE) ||
@@ -189,7 +221,12 @@ class TravellersTales : JavaPlugin() {
         val sb = Bukkit.getScoreboardManager().mainScoreboard
         sb.teams.toList().forEach { team ->
             val n = team.name
-            if (n.startsWith("Trav_") || n.startsWith("Warden_") || n.startsWith("HB_") || n.startsWith("HBS_")) {
+            if (n == "Wither" ||
+                n.startsWith("Trav_") ||
+                n.startsWith("Warden_") ||
+                n.startsWith("HB_") ||
+                n.startsWith("HBS_")
+            ) {
                 team.unregister()
             }
         }

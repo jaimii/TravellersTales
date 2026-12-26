@@ -20,14 +20,15 @@ import org.bukkit.scoreboard.Team
 import org.bukkit.util.Vector
 import project.kompass.travellersTales.TravellersTales
 import project.kompass.travellersTales.boss.bar.BossBarSettings
+import project.kompass.travellersTales.listener.MobDropProtectionListener
 import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.ExperienceUtil
 import project.kompass.travellersTales.util.mm
-import project.kompass.travellersTales.listener.MobDropProtectionListener
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -59,24 +60,30 @@ class ActiveHerobrineFight(
     private var herobrineTeam: Team? = null
     private var steveTeam: Team? = null
 
+    // Reusable scratch locations for hot loops
+    private val scratchLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchMannequinLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchPlayerLoc = Location(null, 0.0, 0.0, 0.0)
+
     // Saved world state for Day/Night sky flickering without advancing day count
     private val savedFullTime: Long = world.fullTime
     private val wasAdvanceTime: Boolean = world.getGameRuleValue(GameRules.ADVANCE_TIME)
 
-    // 3x3 Slam Settings (1.8-block radius from center covers the 3x3 block grid, -1..1 terraform radius)
+    // 3x3 Slam Settings
     private val slamRadius: Double = 1.8
-    private val slamBlockHalfSize: Int = 1 // -1..1 X and -1..1 Z = exact 3x3 blocks
-    private val phase1SlamDamage: Double = 4.0  // 2 hearts unblockable/armor-ignoring
-    private val phase2SlamDamage: Double = 8.0  // 4 hearts unblockable/armor-ignoring
-    private val phase3SlamDamage: Double = 10.0 // 10 unblockable/armor-ignoring damage
+    private val slamBlockHalfSize: Int = 1
+    private val phase1SlamDamage: Double = 4.0
+    private val phase2SlamDamage: Double = 8.0
+    private val phase3SlamDamage: Double = 10.0
 
     // Fight State Machine
-    var currentPhase: Int = 0 // 0 = Pre-Phase 1, 1 = Phase 1, 2 = Phase 2, 3 = Phase 3
+    var currentPhase: Int = 0
         private set
     var isFloatingInvulnerable: Boolean = false
         private set
     var isDyingAnimation: Boolean = false
         private set
+    private var inPhaseSequence: Boolean = false
     private var isSlamming: Boolean = false
     private var isLevitatingUp: Boolean = false
     private var waitingForStevesToDie: Boolean = false
@@ -117,6 +124,12 @@ class ActiveHerobrineFight(
         Color.fromRGB(60, 80, 255),
         Color.fromRGB(200, 0, 255)
     )
+    private val preCachedRainbowTransitions = rainbowDustColors.indices.map { i ->
+        Particle.DustTransition(rainbowDustColors[i], rainbowDustColors[(i + 1) % rainbowDustColors.size], 1.7f)
+    }
+    private val preCachedBodyRainbowTransitions = rainbowDustColors.indices.map { i ->
+        Particle.DustTransition(rainbowDustColors[i], rainbowDustColors[(i + 1) % rainbowDustColors.size], 1.8f)
+    }
     private var rainbowColorIndex: Int = 0
 
     @Suppress("UnstableApiUsage")
@@ -145,7 +158,8 @@ class ActiveHerobrineFight(
         herobrineTeam?.addEntity(mannequin)
 
         for (player in world.players) {
-            if (player.location.distanceSquared(spawnOrigin) <= 4096.0) { // 64^2
+            player.getLocation(scratchPlayerLoc)
+            if (scratchPlayerLoc.distanceSquared(spawnOrigin) <= 4096.0) { // 64^2
                 player.addPotionEffect(PotionEffect(PotionEffectType.DARKNESS, 200, 0, false, false, true))
             }
         }
@@ -163,7 +177,7 @@ class ActiveHerobrineFight(
         plugin.bossBarManager.rebindEntity(loaded)
         syncPhaseBossBar()
 
-        if (wasUnloaded && !isDyingAnimation && currentPhase > 0 && !waitingForStevesToDie) {
+        if (wasUnloaded && !isDyingAnimation && currentPhase > 0 && !waitingForStevesToDie && !inPhaseSequence) {
             isFloatingInvulnerable = false
             isSlamming = false
             isLevitatingUp = false
@@ -173,6 +187,8 @@ class ActiveHerobrineFight(
             }
             loaded.teleport(groundLoc)
             loaded.equipment.setItemInMainHand(ItemStack(getPhaseSwordMaterial()))
+        } else if (wasUnloaded && inPhaseSequence && !isDyingAnimation) {
+            loaded.setGravity(false)
         }
     }
 
@@ -291,8 +307,9 @@ class ActiveHerobrineFight(
             }
         }
         for (steveMannequin in liveSteves) {
-            if (steveMannequin.location.distanceSquared(herobrineLoc) > 576.0) {
-                for (ent in steveMannequin.location.getNearbyEntities(24.0, 16.0, 24.0)) {
+            steveMannequin.getLocation(scratchLoc)
+            if (scratchLoc.distanceSquared(herobrineLoc) > 576.0) {
+                for (ent in scratchLoc.getNearbyEntities(24.0, 16.0, 24.0)) {
                     if (ent is Mob && ent.isValid && ent.health > 0.0) {
                         scannedMobs[ent.uniqueId] = ent
                     }
@@ -314,7 +331,6 @@ class ActiveHerobrineFight(
         for (mob in scannedMobs.values) {
             if (isDyingAnimation || isDeadOrRemoved) return
 
-            // 1. Iron Golems are NOT scared and actively attack Steve minions & Herobrine
             if (mob is IronGolem) {
                 golemsFound.add(mob)
                 activeGolemIds.add(mob.uniqueId)
@@ -335,7 +351,7 @@ class ActiveHerobrineFight(
                     ?: continue
 
                 val distSq = gLoc.distanceSquared(nearestTarget.location)
-                if (distSq > 2304.0) continue // 48 blocks
+                if (distSq > 2304.0) continue
 
                 mob.target = nearestTarget
                 val dir = nearestTarget.location.toVector().subtract(gLoc.toVector()).setY(0.0)
@@ -360,7 +376,6 @@ class ActiveHerobrineFight(
                 continue
             }
 
-            // 2. Exclude other bosses & Herobrine's own minions from fear
             val pdc = mob.persistentDataContainer
             if (mob is Boss || mob is Warden ||
                 pdc.has(MobKeys.MOB_ID, PersistentDataType.STRING) ||
@@ -369,12 +384,11 @@ class ActiveHerobrineFight(
                 continue
             }
 
-            // 3. Find nearest Herobrine / Steve threat within fear radius
-            val mLoc = mob.location
+            mob.getLocation(scratchLoc)
             var closestThreatLoc: Location? = null
             var closestDistSq = Double.MAX_VALUE
             for ((tLoc, radiusSq) in threatCenters) {
-                val dSq = mLoc.distanceSquared(tLoc)
+                val dSq = scratchLoc.distanceSquared(tLoc)
                 if (dSq <= radiusSq && dSq < closestDistSq) {
                     closestDistSq = dSq
                     closestThreatLoc = tLoc
@@ -389,7 +403,7 @@ class ActiveHerobrineFight(
                     mob.fuseTicks = 0
                 }
 
-                val awayVec = mLoc.toVector().subtract(closestThreatLoc.toVector()).setY(0.0)
+                val awayVec = scratchLoc.toVector().subtract(closestThreatLoc.toVector()).setY(0.0)
                 if (awayVec.lengthSquared() < 1e-4) {
                     val angle = Random.nextDouble(0.0, 2.0 * PI)
                     awayVec.setX(cos(angle)).setZ(sin(angle))
@@ -397,11 +411,11 @@ class ActiveHerobrineFight(
                     awayVec.normalize()
                 }
 
-                val rotLoc = mLoc.clone().setDirection(awayVec)
+                val rotLoc = scratchLoc.clone().setDirection(awayVec)
                 mob.setRotation(rotLoc.yaw, 0f)
 
-                val fleeDest = mLoc.clone().add(awayVec.clone().multiply(10.0))
-                fleeDest.y = findArenaGroundY(fleeDest, mLoc.y)
+                val fleeDest = scratchLoc.clone().add(awayVec.clone().multiply(10.0))
+                fleeDest.y = findArenaGroundY(fleeDest, scratchLoc.y)
 
                 val moved = mob.pathfinder.moveTo(fleeDest, 1.45)
                 val needsVelocityPush = !moved ||
@@ -465,12 +479,14 @@ class ActiveHerobrineFight(
 
             val progress = step.toDouble() / durationTicks
             val curY = startLoc.y + (targetY - startLoc.y) * progress
-            val nextLoc = Location(world, startLoc.x, curY, startLoc.z, mannequin.location.yaw, mannequin.location.pitch)
-            mannequin.teleport(nextLoc)
+            mannequin.getLocation(scratchMannequinLoc)
+            scratchMannequinLoc.set(startLoc.x, curY, startLoc.z)
+            mannequin.teleport(scratchMannequinLoc)
 
             resolveCombatTarget()?.let { faceLocation(it.eyeLocation) }
-            world.spawnParticle(Particle.DUST, nextLoc.clone().add(0.0, 0.8, 0.0), 6, 0.4, 0.4, 0.4, 0.0, redstoneDust)
-            world.spawnParticle(Particle.ELECTRIC_SPARK, nextLoc.clone().add(0.0, 0.8, 0.0), 4, 0.3, 0.3, 0.3, 0.02)
+            scratchMannequinLoc.y = curY + 0.8
+            world.spawnParticle(Particle.DUST, scratchMannequinLoc, 6, 0.4, 0.4, 0.4, 0.0, redstoneDust)
+            world.spawnParticle(Particle.ELECTRIC_SPARK, scratchMannequinLoc, 4, 0.3, 0.3, 0.3, 0.02)
         }
     }
 
@@ -546,8 +562,10 @@ class ActiveHerobrineFight(
             toggleNight = !toggleNight
         }
 
+        inPhaseSequence = true
         enterFloatingInvulnerableState(spawnSteves = false)
         runLater(45L) {
+            inPhaseSequence = false
             if (!isDeadOrRemoved && ensureLiveMannequin()) {
                 val slamTarget = pickRandomOrSolePlayer() ?: currentTarget ?: resolveSummonerOrNearest()
                 if (slamTarget != null) {
@@ -567,15 +585,17 @@ class ActiveHerobrineFight(
     // ========================================================================
 
     private fun playPhaseTransitionAnimation(isPhase3Rainbow: Boolean, onExplosionComplete: () -> Unit) {
+        inPhaseSequence = true
         damageSinceLastSteveWave = 0.0
         waitingForStevesToDie = false
         floatingSteveWaitTicks = 0
         activeSteves.forEach { if (it.mannequin.isValid) it.mannequin.remove() }
         activeSteves.clear()
 
-        val mLoc = mannequin.location
+        mannequin.getLocation(scratchMannequinLoc)
         for (player in world.players) {
-            if (player.location.distanceSquared(mLoc) <= 9216.0) { // 96^2
+            player.getLocation(scratchPlayerLoc)
+            if (scratchPlayerLoc.distanceSquared(scratchMannequinLoc) <= 9216.0) { // 96^2
                 player.addPotionEffect(PotionEffect(PotionEffectType.DARKNESS, 95, 0, false, false, true))
             }
         }
@@ -597,12 +617,16 @@ class ActiveHerobrineFight(
             }
 
             runLater(70L) {
-                if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
+                if (isDeadOrRemoved || !ensureLiveMannequin()) {
+                    inPhaseSequence = false
+                    return@runLater
+                }
                 val loc = mannequin.location
                 val arenaFloorLoc = Location(world, loc.x, findArenaGroundY(loc, spawnOrigin.y), loc.z)
 
                 for (player in world.players) {
-                    if (player.location.distanceSquared(loc) <= 16384.0) { // 128^2
+                    player.getLocation(scratchPlayerLoc)
+                    if (scratchPlayerLoc.distanceSquared(loc) <= 16384.0) { // 128^2
                         player.removePotionEffect(PotionEffectType.DARKNESS)
                     }
                 }
@@ -640,6 +664,7 @@ class ActiveHerobrineFight(
             if (target != null) {
                 performPhase2PreSlamSequence(target)
             } else {
+                inPhaseSequence = false
                 isFloatingInvulnerable = false
                 isSlamming = false
                 mannequin.setGravity(true)
@@ -662,6 +687,7 @@ class ActiveHerobrineFight(
             if (target != null) {
                 performPhase3PreSlamSequence(target)
             } else {
+                inPhaseSequence = false
                 isFloatingInvulnerable = false
                 isSlamming = false
                 mannequin.setGravity(true)
@@ -671,47 +697,44 @@ class ActiveHerobrineFight(
     }
 
     // ========================================================================
-    // 32x32 PHASE-CHANGING ARENA PARTICLE AURA (radius = 16.0 blocks)
+    // 32x32 PHASE-CHANGING ARENA PARTICLE AURA (radius = 16.0 blocks, ZERO-ALLOC)
     // ========================================================================
 
     private fun tickPhaseArenaAura(center: Location) {
         if (currentPhase <= 0) return
-        val halfSize = 16.0 // 32x32 footprint!
+        val halfSize = 16.0
         val groundY = findArenaGroundY(center, spawnOrigin.y) + 0.2
+        val cx = center.x
+        val cz = center.z
+        scratchLoc.world = world
 
-        repeat(24) {
-            val dx = Random.nextDouble(-halfSize, halfSize)
-            val dz = Random.nextDouble(-halfSize, halfSize)
-            val yOffset = Random.nextDouble(0.0, 5.5)
-            val pt = Location(world, center.x + dx, groundY + yOffset, center.z + dz)
+        for (i in 0 until 24) {
+            val px = cx + Random.nextDouble(-halfSize, halfSize)
+            val py = groundY + Random.nextDouble(0.0, 5.5)
+            val pz = cz + Random.nextDouble(-halfSize, halfSize)
+            scratchLoc.set(px, py, pz)
 
             when (currentPhase) {
                 1 -> {
-                    world.spawnParticle(Particle.DUST, pt, 1, 0.1, 0.2, 0.1, 0.0, redstoneDust)
-                    if (it % 3 == 0) {
-                        world.spawnParticle(Particle.END_ROD, pt, 1, 0.05, 0.1, 0.05, 0.01)
-                        world.spawnParticle(Particle.ELECTRIC_SPARK, pt, 1, 0.05, 0.1, 0.05, 0.02)
+                    world.spawnParticle(Particle.DUST, scratchLoc, 1, 0.1, 0.2, 0.1, 0.0, redstoneDust)
+                    if (i % 3 == 0) {
+                        world.spawnParticle(Particle.END_ROD, scratchLoc, 1, 0.05, 0.1, 0.05, 0.01)
+                        world.spawnParticle(Particle.ELECTRIC_SPARK, scratchLoc, 1, 0.05, 0.1, 0.05, 0.02)
                     }
                 }
                 2 -> {
-                    world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 1, 0.15, 0.3, 0.15, 0.0, deepRedTransition)
-                    if (it % 3 == 0) {
-                        world.spawnParticle(Particle.SOUL_FIRE_FLAME, pt, 1, 0.05, 0.1, 0.05, 0.01)
-                        world.spawnParticle(Particle.LARGE_SMOKE, pt, 1, 0.1, 0.1, 0.1, 0.01)
+                    world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratchLoc, 1, 0.15, 0.3, 0.15, 0.0, deepRedTransition)
+                    if (i % 3 == 0) {
+                        world.spawnParticle(Particle.SOUL_FIRE_FLAME, scratchLoc, 1, 0.05, 0.1, 0.05, 0.01)
+                        world.spawnParticle(Particle.LARGE_SMOKE, scratchLoc, 1, 0.1, 0.1, 0.1, 0.01)
                     }
                 }
                 else -> {
-                    val c1 = rainbowDustColors.random()
-                    val c2 = rainbowDustColors.random()
-                    world.spawnParticle(
-                        Particle.DUST_COLOR_TRANSITION,
-                        pt,
-                        1, 0.15, 0.35, 0.15, 0.0,
-                        Particle.DustTransition(c1, c2, 1.7f)
-                    )
-                    if (it % 3 == 0) {
-                        world.spawnParticle(Particle.END_ROD, pt, 1, 0.05, 0.1, 0.05, 0.02)
-                        world.spawnParticle(Particle.PORTAL, pt, 2, 0.1, 0.1, 0.1, 0.05)
+                    val transition = preCachedRainbowTransitions[Random.nextInt(preCachedRainbowTransitions.size)]
+                    world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratchLoc, 1, 0.15, 0.35, 0.15, 0.0, transition)
+                    if (i % 3 == 0) {
+                        world.spawnParticle(Particle.END_ROD, scratchLoc, 1, 0.05, 0.1, 0.05, 0.02)
+                        world.spawnParticle(Particle.PORTAL, scratchLoc, 2, 0.1, 0.1, 0.1, 0.05)
                     }
                 }
             }
@@ -723,7 +746,6 @@ class ActiveHerobrineFight(
     // ========================================================================
 
     private fun scheduleCoreLoops() {
-        // 5-Tick Loop: Mob Fear, Iron Golem Aggro & Cached Golem List
         runTimer(5L, 5L) {
             if (isDeadOrRemoved || isDyingAnimation) return@runTimer
             tickMobFearAndIronGolemAggro()
@@ -733,31 +755,34 @@ class ActiveHerobrineFight(
         runTimer(2L, 2L) {
             if (isDeadOrRemoved || isDyingAnimation) return@runTimer
             if (!ensureLiveMannequin() || mannequin.health <= 0.0) return@runTimer
-            val pLoc = mannequin.location.add(0.0, 1.1, 0.0)
+            mannequin.getLocation(scratchMannequinLoc)
 
-            tickPhaseArenaAura(mannequin.location)
+            tickPhaseArenaAura(scratchMannequinLoc)
 
+            scratchMannequinLoc.y += 1.1
             if (currentPhase >= 3) {
                 rainbowColorIndex = (rainbowColorIndex + 1) % rainbowTeamColors.size
                 herobrineTeam?.color(rainbowTeamColors[rainbowColorIndex])
-                val c1 = rainbowDustColors[rainbowColorIndex % rainbowDustColors.size]
-                val c2 = rainbowDustColors[(rainbowColorIndex + 1) % rainbowDustColors.size]
+                val bodyTransition = preCachedBodyRainbowTransitions[rainbowColorIndex % preCachedBodyRainbowTransitions.size]
                 world.spawnParticle(
                     Particle.DUST_COLOR_TRANSITION,
-                    pLoc,
+                    scratchMannequinLoc,
                     6, 0.4, 0.6, 0.4, 0.0,
-                    Particle.DustTransition(c1, c2, 1.8f)
+                    bodyTransition
                 )
-                world.spawnParticle(Particle.ELECTRIC_SPARK, pLoc, 3, 0.35, 0.5, 0.35, 0.02)
-                world.spawnParticle(Particle.ENCHANT, pLoc.clone().add(0.0, 0.5, 0.0), 5, 0.4, 0.5, 0.4, 0.5)
+                world.spawnParticle(Particle.ELECTRIC_SPARK, scratchMannequinLoc, 3, 0.35, 0.5, 0.35, 0.02)
+                scratchMannequinLoc.y += 0.5
+                world.spawnParticle(Particle.ENCHANT, scratchMannequinLoc, 5, 0.4, 0.5, 0.4, 0.5)
             } else if (currentPhase == 2) {
-                world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pLoc, 6, 0.4, 0.6, 0.4, 0.0, deepRedTransition)
-                world.spawnParticle(Particle.DUST, pLoc, 4, 0.35, 0.5, 0.35, 0.0, redstoneDust)
-                world.spawnParticle(Particle.ENCHANT, pLoc.clone().add(0.0, 0.5, 0.0), 4, 0.4, 0.5, 0.4, 0.5)
+                world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratchMannequinLoc, 6, 0.4, 0.6, 0.4, 0.0, deepRedTransition)
+                world.spawnParticle(Particle.DUST, scratchMannequinLoc, 4, 0.35, 0.5, 0.35, 0.0, redstoneDust)
+                scratchMannequinLoc.y += 0.5
+                world.spawnParticle(Particle.ENCHANT, scratchMannequinLoc, 4, 0.4, 0.5, 0.4, 0.5)
             } else {
-                world.spawnParticle(Particle.DUST, pLoc, 3, 0.35, 0.5, 0.35, 0.0, redstoneDust)
-                world.spawnParticle(Particle.ELECTRIC_SPARK, pLoc, 3, 0.35, 0.5, 0.35, 0.02)
-                world.spawnParticle(Particle.ENCHANT, pLoc.clone().add(0.0, 0.5, 0.0), 4, 0.4, 0.5, 0.4, 0.5)
+                world.spawnParticle(Particle.DUST, scratchMannequinLoc, 3, 0.35, 0.5, 0.35, 0.0, redstoneDust)
+                world.spawnParticle(Particle.ELECTRIC_SPARK, scratchMannequinLoc, 3, 0.35, 0.5, 0.35, 0.02)
+                scratchMannequinLoc.y += 0.5
+                world.spawnParticle(Particle.ENCHANT, scratchMannequinLoc, 4, 0.4, 0.5, 0.4, 0.5)
             }
         }
 
@@ -767,8 +792,10 @@ class ActiveHerobrineFight(
             if (!ensureLiveMannequin() || mannequin.health <= 0.0) return@runTimer
             if (attackCooldownTicks > 0) attackCooldownTicks--
 
-            if (mannequin.location.distanceSquared(spawnOrigin) > config.maxCombatDistance * config.maxCombatDistance) {
+            mannequin.getLocation(scratchMannequinLoc)
+            if (scratchMannequinLoc.distanceSquared(spawnOrigin) > config.maxCombatDistance * config.maxCombatDistance) {
                 mannequin.teleport(spawnOrigin)
+                mannequin.getLocation(scratchMannequinLoc)
             }
 
             if (currentPhase == 0) {
@@ -785,10 +812,11 @@ class ActiveHerobrineFight(
                 for (steve in activeSteves) {
                     val sLoc = steve.mannequin.location
                     var nearbyGolem: IronGolem? = null
-                    var bestGolemSq = 25.0 // 5^2
+                    var bestGolemSq = 25.0
                     for (g in cachedNearbyGolems) {
                         if (!g.isValid || g.health <= 0.0) continue
-                        val gSq = g.location.distanceSquared(sLoc)
+                        g.getLocation(scratchLoc)
+                        val gSq = scratchLoc.distanceSquared(sLoc)
                         if (gSq <= bestGolemSq) {
                             bestGolemSq = gSq
                             nearbyGolem = g
@@ -825,6 +853,7 @@ class ActiveHerobrineFight(
                             else -> performPhase3PreSlamSequence(chosen)
                         }
                     } else {
+                        inPhaseSequence = false
                         isFloatingInvulnerable = false
                         isSlamming = false
                         mannequin.setGravity(true)
@@ -846,15 +875,15 @@ class ActiveHerobrineFight(
 
             if (isSlamming) return@runTimer
 
-            val mLoc = mannequin.location
             var meleeGolem: IronGolem? = null
-            var bestMeleeSq = 20.25 // 4.5^2
+            var bestMeleeSq = 20.25
             var distantGolem: IronGolem? = null
             var bestDistantSq = config.followRange * config.followRange
 
             for (g in cachedNearbyGolems) {
                 if (!g.isValid || g.health <= 0.0) continue
-                val dSq = g.location.distanceSquared(mLoc)
+                g.getLocation(scratchLoc)
+                val dSq = scratchLoc.distanceSquared(scratchMannequinLoc)
                 if (dSq <= bestMeleeSq) {
                     bestMeleeSq = dSq
                     meleeGolem = g
@@ -877,10 +906,10 @@ class ActiveHerobrineFight(
                 tickGroundCombat(target)
             } else if (distantGolem != null) {
                 faceLocation(distantGolem.eyeLocation)
-                val flatDiff = distantGolem.location.toVector().subtract(mLoc.toVector()).setY(0.0)
+                val flatDiff = distantGolem.location.toVector().subtract(scratchMannequinLoc.toVector()).setY(0.0)
                 if (flatDiff.lengthSquared() > 5.0) {
                     val moveDir = flatDiff.normalize()
-                    val ahead = mLoc.clone().add(moveDir).block
+                    val ahead = scratchMannequinLoc.clone().add(moveDir).block
                     val jumpY = if (mannequin.isOnGround && ahead.type.isSolid && ahead.getRelative(0, 1, 0).isPassable) 0.42 else mannequin.velocity.y
                     mannequin.velocity = Vector(moveDir.x * config.movementSpeed, jumpY, moveDir.z * config.movementSpeed)
                 }
@@ -925,26 +954,26 @@ class ActiveHerobrineFight(
             world.playSound(mannequin.location, Sound.ITEM_ARMOR_EQUIP_IRON, SoundCategory.HOSTILE, 1.5f, 1.0f)
         }
 
-        val mLoc = mannequin.location
-        val tLoc = target.location
-        val flatDiff = tLoc.toVector().subtract(mLoc.toVector()).setY(0.0)
+        mannequin.getLocation(scratchMannequinLoc)
+        target.getLocation(scratchPlayerLoc)
+        val flatDiff = scratchPlayerLoc.toVector().subtract(scratchMannequinLoc.toVector()).setY(0.0)
         val distSq = flatDiff.lengthSquared()
 
         if (!usingRangedStance) {
             if (distSq > 5.5) {
                 val moveDir = flatDiff.clone().normalize()
-                val ahead = mLoc.clone().add(moveDir).block
+                val ahead = scratchMannequinLoc.clone().add(moveDir).block
                 val jumpY = if (mannequin.isOnGround && ahead.type.isSolid && ahead.getRelative(0, 1, 0).isPassable) 0.42 else mannequin.velocity.y
                 mannequin.velocity = Vector(moveDir.x * config.movementSpeed, jumpY, moveDir.z * config.movementSpeed)
             }
 
-            if (distSq <= 9.0 && abs(tLoc.y - mLoc.y) <= 2.5 && attackCooldownTicks <= 0) {
+            if (distSq <= 9.0 && abs(scratchPlayerLoc.y - scratchMannequinLoc.y) <= 2.5 && attackCooldownTicks <= 0) {
                 attackCooldownTicks = 15
                 executePvpMeleeStrike(target)
             }
         } else {
             if (distSq < 64.0) {
-                val backDir = mLoc.toVector().subtract(tLoc.toVector()).setY(0.0).normalize()
+                val backDir = scratchMannequinLoc.toVector().subtract(scratchPlayerLoc.toVector()).setY(0.0).normalize()
                 mannequin.velocity = Vector(backDir.x * 0.25, mannequin.velocity.y, backDir.z * 0.25)
             } else if (distSq > 324.0) {
                 val moveDir = flatDiff.clone().normalize()
@@ -1081,9 +1110,9 @@ class ActiveHerobrineFight(
 
     private fun spawnSteveWave(phaseTier: Int, referenceLoc: Location) {
         val countPerType = when (phaseTier) {
-            3 -> 10 // 10 Melee + 10 Archer = 20 Steves
-            2 -> 7  // 7 Melee + 7 Archer = 14 Steves
-            else -> 4 // 4 Melee + 4 Archer = 8 Steves
+            3 -> 10
+            2 -> 7
+            else -> 4
         }
         val total = countPerType * 2
 
@@ -1108,10 +1137,11 @@ class ActiveHerobrineFight(
     }
 
     // ========================================================================
-    // PHASE 2 PRE-SLAM: LIGHTNING -> LASER -> 1 TRIDENT/PLAYER -> TRIDENT DOME (1x) -> 3s DELAY -> SLAM
+    // PHASE 2 PRE-SLAM SEQUENCE
     // ========================================================================
 
     private fun performPhase2PreSlamSequence(target: Player) {
+        inPhaseSequence = true
         isFloatingInvulnerable = true
         isSlamming = true
         currentTarget = target
@@ -1134,16 +1164,20 @@ class ActiveHerobrineFight(
         }
 
         runLater(345L) {
-            if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
+            if (isDeadOrRemoved || !ensureLiveMannequin()) {
+                inPhaseSequence = false
+                return@runLater
+            }
             scheduleThreeSecondDelayedSlam(fallbackTarget = target, isPhase3 = false)
         }
     }
 
     // ========================================================================
-    // PHASE 3 PRE-SLAM: LIGHTNING -> LASER -> 3 SETS OF TRIDENTS -> TRIDENT DOME (2x) -> DRAGON LASER -> 3s DELAY -> SLAM
+    // PHASE 3 PRE-SLAM SEQUENCE
     // ========================================================================
 
     private fun performPhase3PreSlamSequence(target: Player) {
+        inPhaseSequence = true
         isFloatingInvulnerable = true
         isSlamming = true
         currentTarget = target
@@ -1177,7 +1211,10 @@ class ActiveHerobrineFight(
         }
 
         runLater(610L) {
-            if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
+            if (isDeadOrRemoved || !ensureLiveMannequin()) {
+                inPhaseSequence = false
+                return@runLater
+            }
             scheduleThreeSecondDelayedSlam(fallbackTarget = target, isPhase3 = true)
         }
     }
@@ -1217,11 +1254,12 @@ class ActiveHerobrineFight(
                 return@runTimer
             }
 
-            val currentOrigin = mannequin.location.add(0.0, 1.62, 0.0)
-            laserGuardians.forEach { if (it.isValid) it.teleport(currentOrigin) }
+            mannequin.getLocation(scratchMannequinLoc)
+            scratchMannequinLoc.y += 1.62
+            laserGuardians.forEach { if (it.isValid) it.teleport(scratchMannequinLoc) }
 
             val pitch = 0.6f + (laserTick / durationTicks.toFloat()) * 1.4f
-            world.playSound(currentOrigin, Sound.ENTITY_GUARDIAN_ATTACK, SoundCategory.HOSTILE, 2.0f, pitch)
+            world.playSound(scratchMannequinLoc, Sound.ENTITY_GUARDIAN_ATTACK, SoundCategory.HOSTILE, 2.0f, pitch)
         }
 
         runLater(durationTicks.toLong()) {
@@ -1268,7 +1306,8 @@ class ActiveHerobrineFight(
                     cancelTask(watchTask)
                     return@runTimer
                 }
-                world.spawnParticle(Particle.DUST_COLOR_TRANSITION, trident.location, 3, 0.1, 0.1, 0.1, 0.0, deepRedTransition)
+                trident.getLocation(scratchLoc)
+                world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratchLoc, 3, 0.1, 0.1, 0.1, 0.0, deepRedTransition)
             }
         }
 
@@ -1280,7 +1319,7 @@ class ActiveHerobrineFight(
     }
 
     // ========================================================================
-    // 3D TRIDENT DOME VOLLEY (REPLACES WITHER SKULL RING, LIGHTNING ON HIT)
+    // 3D TRIDENT DOME VOLLEY
     // ========================================================================
 
     private fun triggerTridentDomeVolley() {
@@ -1342,7 +1381,8 @@ class ActiveHerobrineFight(
                     t.velocity = Vector(0.0, 0.0, 0.0)
                 }
                 if (expandTick % 2 == 0) {
-                    world.spawnParticle(Particle.DUST, t.location, 1, 0.05, 0.05, 0.05, 0.0, redstoneDust)
+                    t.getLocation(scratchLoc)
+                    world.spawnParticle(Particle.DUST, scratchLoc, 1, 0.05, 0.05, 0.05, 0.0, redstoneDust)
                 }
             }
         }
@@ -1377,7 +1417,8 @@ class ActiveHerobrineFight(
                             val rot = t.location.setDirection(dir)
                             t.setRotation(rot.yaw, rot.pitch)
                         }
-                        world.spawnParticle(Particle.ELECTRIC_SPARK, t.location, 2, 0.05, 0.05, 0.05, 0.01)
+                        t.getLocation(scratchLoc)
+                        world.spawnParticle(Particle.ELECTRIC_SPARK, scratchLoc, 2, 0.05, 0.05, 0.05, 0.01)
                     }
                 }
             }
@@ -1412,7 +1453,8 @@ class ActiveHerobrineFight(
 
                     if (isDeadOrRemoved || validTridents.isEmpty() || homeStep > 45) {
                         validTridents.forEach { t ->
-                            world.spawnParticle(Particle.ELECTRIC_SPARK, t.location, 6, 0.2, 0.2, 0.2, 0.05)
+                            t.getLocation(scratchLoc)
+                            world.spawnParticle(Particle.ELECTRIC_SPARK, scratchLoc, 6, 0.2, 0.2, 0.2, 0.05)
                             t.remove()
                         }
                         validTridents.clear()
@@ -1424,8 +1466,9 @@ class ActiveHerobrineFight(
                     val iter = validTridents.iterator()
                     while (iter.hasNext()) {
                         val t = iter.next()
+                        t.getLocation(scratchLoc)
                         if (liveTarget != null) {
-                            val desired = liveTarget.eyeLocation.toVector().subtract(t.location.toVector())
+                            val desired = liveTarget.eyeLocation.toVector().subtract(scratchLoc.toVector())
                             if (desired.lengthSquared() > 1e-4) {
                                 desired.normalize()
                                 val cur = t.velocity
@@ -1438,14 +1481,16 @@ class ActiveHerobrineFight(
                             }
                         }
 
-                        val tLoc = t.location
-                        world.spawnParticle(Particle.DUST, tLoc, 1, 0.05, 0.05, 0.05, 0.0, redstoneDust)
+                        world.spawnParticle(Particle.DUST, scratchLoc, 1, 0.05, 0.05, 0.05, 0.0, redstoneDust)
 
                         var hitGolem: IronGolem? = null
                         for (g in golems) {
-                            if (g.isValid && g.health > 0.0 && g.location.distanceSquared(tLoc) <= 3.24) {
-                                hitGolem = g
-                                break
+                            if (g.isValid && g.health > 0.0) {
+                                g.getLocation(scratchPlayerLoc)
+                                if (scratchPlayerLoc.distanceSquared(scratchLoc) <= 3.24) {
+                                    hitGolem = g
+                                    break
+                                }
                             }
                         }
                         if (hitGolem != null) {
@@ -1458,7 +1503,8 @@ class ActiveHerobrineFight(
                         var hitPlayer: Player? = null
                         for (p in world.players) {
                             if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
-                                if (p.location.distanceSquared(tLoc) <= 2.25) { // 1.5^2
+                                p.getLocation(scratchPlayerLoc)
+                                if (scratchPlayerLoc.distanceSquared(scratchLoc) <= 2.25) {
                                     hitPlayer = p
                                     break
                                 }
@@ -1467,8 +1513,8 @@ class ActiveHerobrineFight(
                         if (hitPlayer != null) {
                             if (hitPlayer.isBlocking && isFrontalHit(hitPlayer, t)) {
                                 hitPlayer.world.playSound(hitPlayer.location, Sound.ITEM_SHIELD_BLOCK, SoundCategory.PLAYERS, 1.5f, 1.0f)
-                                hitPlayer.world.spawnParticle(Particle.CRIT, tLoc, 12, 0.25, 0.25, 0.25, 0.1)
-                                val push = hitPlayer.location.toVector().subtract(tLoc.toVector()).setY(0.0)
+                                hitPlayer.world.spawnParticle(Particle.CRIT, scratchLoc, 12, 0.25, 0.25, 0.25, 0.1)
+                                val push = hitPlayer.location.toVector().subtract(scratchLoc.toVector()).setY(0.0)
                                 if (push.lengthSquared() > 1e-4) push.normalize()
                                 hitPlayer.velocity = hitPlayer.velocity.add(push.multiply(0.35).setY(0.15))
                             } else {
@@ -1490,7 +1536,7 @@ class ActiveHerobrineFight(
     }
 
     // ========================================================================
-    // PHASE 3 FLOATING SKILL: OUTWARD-SPIRALING ENDER DRAGON LASER BEAM (O(N) RAY MATH)
+    // PHASE 3 FLOATING SKILL: OUTWARD-SPIRALING ENDER DRAGON LASER BEAM (ZERO-ALLOC)
     // ========================================================================
 
     private fun triggerPhase3DragonLaserSweep() {
@@ -1512,21 +1558,28 @@ class ActiveHerobrineFight(
                 return@runTimer
             }
 
-            val eye = mannequin.location.clone().add(0.0, 1.62, 0.0)
+            mannequin.getLocation(scratchMannequinLoc)
+            val ax = scratchMannequinLoc.x
+            val ay = scratchMannequinLoc.y + 1.62
+            val az = scratchMannequinLoc.z
 
             if (tick <= chargeTicks) {
-                world.spawnParticle(Particle.END_ROD, eye, 8, 1.2, 1.2, 1.2, 0.05)
+                scratchLoc.world = world
+                scratchLoc.set(ax, ay, az)
+                world.spawnParticle(Particle.END_ROD, scratchLoc, 8, 1.2, 1.2, 1.2, 0.05)
                 if (tick % 6 == 0) {
-                    world.spawnParticle(Particle.FLASH, eye, 1, 0.1, 0.1, 0.1, 0.0, Color.WHITE)
+                    world.spawnParticle(Particle.FLASH, scratchLoc, 1, 0.1, 0.1, 0.1, 0.0, Color.WHITE)
                 }
                 return@runTimer
             }
 
             val laserStep = tick - chargeTicks
             if (laserStep == 1) {
-                world.playSound(eye, Sound.ENTITY_WARDEN_SONIC_BOOM, SoundCategory.HOSTILE, 5.0f, 0.85f)
-                world.playSound(eye, Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 4.0f, 0.9f)
-                world.spawnParticle(Particle.FLASH, eye, 2, 0.2, 0.2, 0.2, 0.0, Color.WHITE)
+                scratchLoc.world = world
+                scratchLoc.set(ax, ay, az)
+                world.playSound(scratchLoc, Sound.ENTITY_WARDEN_SONIC_BOOM, SoundCategory.HOSTILE, 5.0f, 0.85f)
+                world.playSound(scratchLoc, Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 4.0f, 0.9f)
+                world.spawnParticle(Particle.FLASH, scratchLoc, 2, 0.2, 0.2, 0.2, 0.0, Color.WHITE)
             }
 
             val spiralProgress = laserStep.toDouble() / spiralTicks
@@ -1534,67 +1587,81 @@ class ActiveHerobrineFight(
             val angleDeg = (laserStep * 16.0) % 360.0
             val angleRad = Math.toRadians(angleDeg)
 
-            val targetX = mannequin.location.x + cos(angleRad) * currentRadius
-            val targetZ = mannequin.location.z + sin(angleRad) * currentRadius
-            val groundCandidate = Location(world, targetX, spawnOrigin.y, targetZ)
-            val targetY = findArenaGroundY(groundCandidate, spawnOrigin.y)
-            val groundImpactLoc = Location(world, targetX, targetY, targetZ)
+            val bx = ax + cos(angleRad) * currentRadius
+            val bz = az + sin(angleRad) * currentRadius
+            scratchLoc.world = world
+            scratchLoc.set(bx, spawnOrigin.y, bz)
+            val by = findArenaGroundY(scratchLoc, spawnOrigin.y)
 
-            val a = eye.toVector()
-            val b = groundImpactLoc.toVector()
-            val beamVec = b.clone().subtract(a)
-            val totalDist = beamVec.length()
-            if (totalDist < 1e-4) return@runTimer
+            val diffX = bx - ax
+            val diffY = by - ay
+            val diffZ = bz - az
+            val totalDistSq = diffX * diffX + diffY * diffY + diffZ * diffZ
+            if (totalDistSq < 1e-8) return@runTimer
+            val totalDist = sqrt(totalDistSq)
+            val invDist = 1.0 / totalDist
+            val dirX = diffX * invDist
+            val dirY = diffY * invDist
+            val dirZ = diffZ * invDist
 
-            val rotLoc = mannequin.location.clone().setDirection(beamVec)
+            val beamVec = Vector(diffX, diffY, diffZ)
+            val rotLoc = scratchMannequinLoc.clone().setDirection(beamVec)
             mannequin.setRotation(rotLoc.yaw, rotLoc.pitch.coerceIn(-65f, 65f))
-            sendHeadRotationIfChanged(rotLoc.yaw, rotLoc.pitch)
+            sendHeadRotationIfChanged(scratchMannequinLoc, rotLoc.yaw, rotLoc.pitch.coerceIn(-65f, 65f))
 
-            val dir = beamVec.clone().multiply(1.0 / totalDist)
-            val c1 = rainbowDustColors[laserStep % rainbowDustColors.size]
-            val c2 = rainbowDustColors[(laserStep + 1) % rainbowDustColors.size]
-            val rainbowLaserDust = Particle.DustTransition(c1, c2, 1.8f)
+            val colorIdx = laserStep % rainbowDustColors.size
+            val c1 = rainbowDustColors[colorIdx]
+            val rainbowLaserDust = preCachedBodyRainbowTransitions[colorIdx]
 
             var d = 0.0
             while (d <= totalDist) {
-                val pt = eye.clone().add(dir.clone().multiply(d))
-                world.spawnParticle(Particle.END_ROD, pt, 2, 0.06, 0.06, 0.06, 0.01)
-                world.spawnParticle(Particle.DRAGON_BREATH, pt, 2, 0.1, 0.1, 0.1, 0.01, 1.0f)
-                world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 1, 0.08, 0.08, 0.08, 0.0, rainbowLaserDust)
+                scratchLoc.set(ax + dirX * d, ay + dirY * d, az + dirZ * d)
+                world.spawnParticle(Particle.END_ROD, scratchLoc, 2, 0.06, 0.06, 0.06, 0.01)
+                world.spawnParticle(Particle.DRAGON_BREATH, scratchLoc, 2, 0.1, 0.1, 0.1, 0.01, 1.0f)
+                world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratchLoc, 1, 0.08, 0.08, 0.08, 0.0, rainbowLaserDust)
                 d += 1.3
             }
 
             for (p in world.players) {
                 if (p.isDead || (p.gameMode != GameMode.SURVIVAL && p.gameMode != GameMode.ADVENTURE)) continue
-                val feet = p.location.toVector()
-                val head = p.eyeLocation.toVector()
+                p.getLocation(scratchPlayerLoc)
+                val px = scratchPlayerLoc.x
+                val py = scratchPlayerLoc.y
+                val pz = scratchPlayerLoc.z
                 val segDistSq = min(
-                    pointToSegmentDistanceSquared(feet, a, b),
-                    pointToSegmentDistanceSquared(head, a, b)
+                    pointToSegmentDistanceSquared(px, py, pz, ax, ay, az, bx, by, bz),
+                    pointToSegmentDistanceSquared(px, py + p.eyeHeight, pz, ax, ay, az, bx, by, bz)
                 )
-                if (segDistSq <= 4.0 || feet.distanceSquared(b) <= 5.76) {
+                val impactSq = (px - bx) * (px - bx) + (py - by) * (py - by) + (pz - bz) * (pz - bz)
+                if (segDistSq <= 4.0 || impactSq <= 5.76) {
                     inflictUnavoidableHerobrineLaserDamage(p, 4.0)
                 }
             }
 
             for (g in cachedNearbyGolems) {
                 if (!g.isValid || g.health <= 0.0) continue
-                val gMid = g.location.add(0.0, 1.4, 0.0).toVector()
-                if (pointToSegmentDistanceSquared(gMid, a, b) <= 4.0 || gMid.distanceSquared(b) <= 5.76) {
+                g.getLocation(scratchPlayerLoc)
+                val gx = scratchPlayerLoc.x
+                val gy = scratchPlayerLoc.y + 1.4
+                val gz = scratchPlayerLoc.z
+                val impactSq = (gx - bx) * (gx - bx) + (gy - by) * (gy - by) + (gz - bz) * (gz - bz)
+                if (pointToSegmentDistanceSquared(gx, gy, gz, ax, ay, az, bx, by, bz) <= 4.0 || impactSq <= 5.76) {
                     damageOrKillGolem(g)
                 }
             }
 
-            world.spawnParticle(Particle.FLASH, groundImpactLoc.clone().add(0.0, 0.3, 0.0), 1, 0.15, 0.15, 0.15, 0.0, c1)
-            world.spawnParticle(Particle.EXPLOSION, groundImpactLoc.clone().add(0.0, 0.3, 0.0), 2, 0.4, 0.2, 0.4, 0.0)
-            world.spawnParticle(Particle.BLOCK, groundImpactLoc.clone().add(0.0, 0.3, 0.0), 20, 0.6, 0.3, 0.6, 0.15, groundDebrisData)
-            world.spawnParticle(Particle.DRAGON_BREATH, groundImpactLoc, 15, 1.0, 0.3, 1.0, 0.04, 1.0f)
-            world.spawnParticle(Particle.GUST, groundImpactLoc.clone().add(0.0, 0.3, 0.0), 2, 0.5, 0.2, 0.5, 0.0)
+            scratchLoc.set(bx, by + 0.3, bz)
+            world.spawnParticle(Particle.FLASH, scratchLoc, 1, 0.15, 0.15, 0.15, 0.0, c1)
+            world.spawnParticle(Particle.EXPLOSION, scratchLoc, 2, 0.4, 0.2, 0.4, 0.0)
+            world.spawnParticle(Particle.BLOCK, scratchLoc, 20, 0.6, 0.3, 0.6, 0.15, groundDebrisData)
+            world.spawnParticle(Particle.GUST, scratchLoc, 2, 0.5, 0.2, 0.5, 0.0)
+            scratchLoc.set(bx, by, bz)
+            world.spawnParticle(Particle.DRAGON_BREATH, scratchLoc, 15, 1.0, 0.3, 1.0, 0.04, 1.0f)
 
             if (laserStep % 3 == 0) {
-                world.playSound(groundImpactLoc, Sound.ENTITY_DRAGON_FIREBALL_EXPLODE, SoundCategory.HOSTILE, 2.8f, 1.2f)
-                world.playSound(groundImpactLoc, Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 2.2f, 0.9f)
-                world.playSound(groundImpactLoc, Sound.ITEM_MACE_SMASH_GROUND, SoundCategory.HOSTILE, 2.2f, 0.85f)
+                world.playSound(scratchLoc, Sound.ENTITY_DRAGON_FIREBALL_EXPLODE, SoundCategory.HOSTILE, 2.8f, 1.2f)
+                world.playSound(scratchLoc, Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 2.2f, 0.9f)
+                world.playSound(scratchLoc, Sound.ITEM_MACE_SMASH_GROUND, SoundCategory.HOSTILE, 2.2f, 0.85f)
             }
         }
     }
@@ -1642,10 +1709,11 @@ class ActiveHerobrineFight(
 
                 world.playSound(arenaLoc, Sound.BLOCK_RESPAWN_ANCHOR_CHARGE, SoundCategory.HOSTILE, 2.5f, 0.7f + waveIdx * 0.15f)
                 val points = (radius * 8).toInt().coerceAtLeast(16)
+                scratchLoc.world = world
                 for (i in 0 until points) {
                     val angle = 2.0 * PI * i / points
-                    val pt = arenaLoc.clone().add(cos(angle) * radius, 0.2, sin(angle) * radius)
-                    world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 3, 0.1, 0.1, 0.1, 0.0, deepRedTransition)
+                    scratchLoc.set(arenaLoc.x + cos(angle) * radius, arenaLoc.y + 0.2, arenaLoc.z + sin(angle) * radius)
+                    world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratchLoc, 3, 0.1, 0.1, 0.1, 0.0, deepRedTransition)
                 }
                 if (waveIdx == 0) {
                     world.spawnParticle(Particle.DUST_COLOR_TRANSITION, arenaLoc.clone().add(0.0, 0.2, 0.0), 12, 0.4, 0.1, 0.4, 0.0, deepRedTransition)
@@ -1707,13 +1775,17 @@ class ActiveHerobrineFight(
     ) {
         val radiusSq = radius * radius
         for (g in cachedNearbyGolems) {
-            if (g.isValid && g.health > 0.0 && g.location.distanceSquared(center) <= radiusSq) {
-                damageOrKillGolem(g)
+            if (g.isValid && g.health > 0.0) {
+                g.getLocation(scratchLoc)
+                if (scratchLoc.distanceSquared(center) <= radiusSq) {
+                    damageOrKillGolem(g)
+                }
             }
         }
         for (p in world.players) {
             if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
-                if (p.location.distanceSquared(center) <= radiusSq) {
+                p.getLocation(scratchPlayerLoc)
+                if (scratchPlayerLoc.distanceSquared(center) <= radiusSq) {
                     p.damage(5.0, source)
                     if (applyWither) {
                         p.addPotionEffect(PotionEffect(PotionEffectType.WITHER, 200, 0, false, true, true))
@@ -1742,7 +1814,7 @@ class ActiveHerobrineFight(
     }
 
     // ========================================================================
-    // 3-SECOND DELAYED SLAM TELEGRAPH & 3x3 SLAMS (PHASE 1, PHASE 2, PHASE 3)
+    // 3-SECOND DELAYED SLAM TELEGRAPH & 3x3 SLAMS
     // ========================================================================
 
     private fun scheduleThreeSecondDelayedSlam(fallbackTarget: Player, isPhase3: Boolean) {
@@ -1769,16 +1841,20 @@ class ActiveHerobrineFight(
                     cancelTask(telegraphTask)
                     return@runTimer
                 }
+                scratchLoc.world = world
                 for (i in 0 until 24) {
                     val angle = 2.0 * PI * i / 24
-                    val ringPt = lockedSlamLoc.clone().add(cos(angle) * slamRadius, 0.15, sin(angle) * slamRadius)
-                    world.spawnParticle(Particle.DUST_COLOR_TRANSITION, ringPt, 2, 0.05, 0.05, 0.05, 0.0, deepRedTransition)
+                    scratchLoc.set(lockedSlamLoc.x + cos(angle) * slamRadius, lockedSlamLoc.y + 0.15, lockedSlamLoc.z + sin(angle) * slamRadius)
+                    world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratchLoc, 2, 0.05, 0.05, 0.05, 0.0, deepRedTransition)
                 }
             }
         }
 
         runLater(60L) {
-            if (isDeadOrRemoved || !ensureLiveMannequin()) return@runLater
+            if (isDeadOrRemoved || !ensureLiveMannequin()) {
+                inPhaseSequence = false
+                return@runLater
+            }
             if (isPhase3) {
                 executePhase3FinalSlam(lockedSlamLoc)
             } else {
@@ -1789,6 +1865,7 @@ class ActiveHerobrineFight(
 
     private fun executePhase3FinalSlam(targetLocation: Location) {
         if (isDeadOrRemoved || !ensureLiveMannequin()) return
+        inPhaseSequence = false
         isFloatingInvulnerable = false
         isSlamming = false
         usingRangedStance = false
@@ -1816,6 +1893,7 @@ class ActiveHerobrineFight(
         if (isDeadOrRemoved || !ensureLiveMannequin()) return
         if (!isFloatingInvulnerable && !isSlamming) return
 
+        inPhaseSequence = false
         isFloatingInvulnerable = false
         isSlamming = false
         usingRangedStance = false
@@ -1847,10 +1925,11 @@ class ActiveHerobrineFight(
             val r = (slamRadius / 2.0) * wave
             runLater((wave * 2).toLong()) {
                 val points = 16
+                scratchLoc.world = world
                 for (i in 0 until points) {
                     val angle = 2.0 * PI * i / points
-                    val pt = slamLoc.clone().add(cos(angle) * r, 0.2, sin(angle) * r)
-                    world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 2, 0.1, 0.05, 0.1, 0.0, deepRedTransition)
+                    scratchLoc.set(slamLoc.x + cos(angle) * r, slamLoc.y + 0.2, slamLoc.z + sin(angle) * r)
+                    world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratchLoc, 2, 0.1, 0.05, 0.1, 0.0, deepRedTransition)
                 }
             }
         }
@@ -1883,16 +1962,17 @@ class ActiveHerobrineFight(
                 cancelTask(telegraphTask)
                 return@runTimer
             }
+            scratchLoc.world = world
             for (i in 0 until 24) {
                 val angle = 2.0 * PI * i / 24
-                val ringPt = slamTargetLoc.clone().add(cos(angle) * slamRadius, 0.15, sin(angle) * slamRadius)
-                world.spawnParticle(Particle.DUST, ringPt, 2, 0.05, 0.05, 0.05, 0.0, redstoneDust)
+                scratchLoc.set(slamTargetLoc.x + cos(angle) * slamRadius, slamTargetLoc.y + 0.15, slamTargetLoc.z + sin(angle) * slamRadius)
+                world.spawnParticle(Particle.DUST, scratchLoc, 2, 0.05, 0.05, 0.05, 0.0, redstoneDust)
             }
             val innerR = slamRadius * (1.0 - (telegraphTick / 30.0))
             for (i in 0 until 12) {
                 val angle = 2.0 * PI * i / 12
-                val innerPt = slamTargetLoc.clone().add(cos(angle) * innerR, 0.15, sin(angle) * innerR)
-                world.spawnParticle(Particle.DUST, innerPt, 1, 0.0, 0.0, 0.0, 0.0, redstoneDust)
+                scratchLoc.set(slamTargetLoc.x + cos(angle) * innerR, slamTargetLoc.y + 0.15, slamTargetLoc.z + sin(angle) * innerR)
+                world.spawnParticle(Particle.DUST, scratchLoc, 1, 0.0, 0.0, 0.0, 0.0, redstoneDust)
             }
         }
 
@@ -1928,10 +2008,11 @@ class ActiveHerobrineFight(
                     val r = (slamRadius / 2.0) * wave
                     runLater((wave * 2).toLong()) {
                         val points = 16
+                        scratchLoc.world = world
                         for (i in 0 until points) {
                             val angle = 2.0 * PI * i / points
-                            val pt = slamTargetLoc.clone().add(cos(angle) * r, 0.2, sin(angle) * r)
-                            world.spawnParticle(Particle.DUST, pt, 2, 0.1, 0.05, 0.1, 0.0, redstoneDust)
+                            scratchLoc.set(slamTargetLoc.x + cos(angle) * r, slamTargetLoc.y + 0.2, slamTargetLoc.z + sin(angle) * r)
+                            world.spawnParticle(Particle.DUST, scratchLoc, 2, 0.1, 0.05, 0.1, 0.0, redstoneDust)
                         }
                     }
                 }
@@ -1955,8 +2036,9 @@ class ActiveHerobrineFight(
                 return@forEach
             }
 
-            val dx = victim.location.x - slamLoc.x
-            val dz = victim.location.z - slamLoc.z
+            victim.getLocation(scratchPlayerLoc)
+            val dx = scratchPlayerLoc.x - slamLoc.x
+            val dz = scratchPlayerLoc.z - slamLoc.z
             if ((dx * dx + dz * dz) <= radiusSq) {
                 if (victim is IronGolem) {
                     damageOrKillGolem(victim)
@@ -1964,7 +2046,7 @@ class ActiveHerobrineFight(
                 }
                 victim.damage(damage, unblockableSource)
 
-                val kb = victim.location.toVector().subtract(slamLoc.toVector()).setY(0.0)
+                val kb = Vector(dx, 0.0, dz)
                 if (kb.lengthSquared() > 1e-4) kb.normalize() else kb.setX(1.0)
                 victim.velocity = victim.velocity.add(kb.multiply(knockbackScale).setY(0.55))
             }
@@ -2071,8 +2153,8 @@ class ActiveHerobrineFight(
         if (isDyingAnimation || isDeadOrRemoved) return
         isDyingAnimation = true
         isFloatingInvulnerable = true
+        inPhaseSequence = false
 
-        // Snapshot killer info immediately while the killer entity is still valid
         val killerInfo = resolveKillerInfo(killer)
 
         ensureLiveMannequin()
@@ -2114,7 +2196,17 @@ class ActiveHerobrineFight(
             nextLoc.pitch = -35f
             mannequin.teleport(nextLoc)
             lastAscendLoc = nextLoc.clone()
-            HerobrinePacketController.broadcastHeadRotation(mannequin.entityId, world.players, nextLoc.yaw, nextLoc.pitch)
+            HerobrinePacketController.broadcastHeadRotationNearby(
+                mannequin.entityId,
+                world,
+                nextLoc.x,
+                nextLoc.y,
+                nextLoc.z,
+                9216.0,
+                nextLoc.yaw,
+                nextLoc.pitch,
+                scratchPlayerLoc
+            )
 
             if (tick % 6 == 0) {
                 val lx = baseGroundLoc.x + Random.nextDouble(-14.0, 14.0)
@@ -2140,8 +2232,9 @@ class ActiveHerobrineFight(
             }
 
             if (tick >= 85) {
-                world.spawnParticle(Particle.END_ROD, mannequin.location.add(0.0, 1.0, 0.0), 15, 0.6, 0.8, 0.6, 0.15)
-                world.spawnParticle(Particle.FLASH, mannequin.location.add(0.0, 1.0, 0.0), 1, 0.0, 0.0, 0.0, 0.0, Color.WHITE)
+                val pLoc = nextLoc.clone().add(0.0, 1.0, 0.0)
+                world.spawnParticle(Particle.END_ROD, pLoc, 15, 0.6, 0.8, 0.6, 0.15)
+                world.spawnParticle(Particle.FLASH, pLoc, 1, 0.0, 0.0, 0.0, 0.0, Color.WHITE)
             }
         }
     }
@@ -2163,6 +2256,17 @@ class ActiveHerobrineFight(
 
             val dropFloorY = findArenaGroundY(finalAscensionLoc, spawnOrigin.y)
             val dropLoc = Location(world, finalAscensionLoc.x, dropFloorY + 0.8, finalAscensionLoc.z)
+
+            // Defer night bosses (Traveller & Giant) for 3 days for all nearby participants & killer
+            val deferred = HashSet<Player>()
+            killerInfo.playerUuid?.let { Bukkit.getPlayer(it)?.let { p -> deferred.add(p) } }
+            for (p in world.players) {
+                p.getLocation(scratchPlayerLoc)
+                if (scratchPlayerLoc.distanceSquared(dropLoc) <= 4096.0) { // 64^2
+                    deferred.add(p)
+                }
+            }
+            deferred.forEach { plugin.travellerManager.deferNaturalBossesForThreeDays(it) }
 
             val rewards = listOf(
                 ItemStack(Material.ENCHANTED_GOLDEN_APPLE, 32),
@@ -2226,25 +2330,34 @@ class ActiveHerobrineFight(
         }
     }
 
-    private fun pointToSegmentDistanceSquared(p: Vector, a: Vector, b: Vector): Double {
-        val abX = b.x - a.x
-        val abY = b.y - a.y
-        val abZ = b.z - a.z
+    private fun pointToSegmentDistanceSquared(
+        px: Double, py: Double, pz: Double,
+        ax: Double, ay: Double, az: Double,
+        bx: Double, by: Double, bz: Double
+    ): Double {
+        val abX = bx - ax
+        val abY = by - ay
+        val abZ = bz - az
         val abLenSq = abX * abX + abY * abY + abZ * abZ
-        if (abLenSq < 1e-6) return p.distanceSquared(a)
-        val apX = p.x - a.x
-        val apY = p.y - a.y
-        val apZ = p.z - a.z
+        if (abLenSq < 1e-6) {
+            val dx = px - ax
+            val dy = py - ay
+            val dz = pz - az
+            return dx * dx + dy * dy + dz * dz
+        }
+        val apX = px - ax
+        val apY = py - ay
+        val apZ = pz - az
         val t = ((apX * abX + apY * abY + apZ * abZ) / abLenSq).coerceIn(0.0, 1.0)
-        val dx = p.x - (a.x + abX * t)
-        val dy = p.y - (a.y + abY * t)
-        val dz = p.z - (a.z + abZ * t)
+        val dx = px - (ax + abX * t)
+        val dy = py - (ay + abY * t)
+        val dz = pz - (az + abZ * t)
         return dx * dx + dy * dy + dz * dz
     }
 
     private fun findArenaGroundY(loc: Location, referenceY: Double = spawnOrigin.y): Double {
-        val bx = loc.blockX
-        val bz = loc.blockZ
+        val bx = floor(loc.x).toInt()
+        val bz = floor(loc.z).toInt()
         if (!world.isChunkLoaded(bx shr 4, bz shr 4)) return referenceY
 
         val baseY = referenceY.toInt()
@@ -2268,7 +2381,8 @@ class ActiveHerobrineFight(
         val result = mutableListOf<Player>()
         for (p in world.players) {
             if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
-                if (p.location.distanceSquared(center) <= radiusSq) {
+                p.getLocation(scratchPlayerLoc)
+                if (scratchPlayerLoc.distanceSquared(center) <= radiusSq) {
                     result.add(p)
                 }
             }
@@ -2279,13 +2393,14 @@ class ActiveHerobrineFight(
     private fun pickRandomOrSolePlayer(): Player? {
         val maxDistSq = config.maxCombatDistance * config.maxCombatDistance
         val followSq = config.followRange * config.followRange
-        val mLoc = mannequin.location
+        mannequin.getLocation(scratchMannequinLoc)
         val candidates = mutableListOf<Player>()
 
         for (p in world.players) {
             if (!p.isDead && (p.gameMode == GameMode.SURVIVAL || p.gameMode == GameMode.ADVENTURE)) {
-                if (p.location.distanceSquared(mLoc) <= followSq &&
-                    p.location.distanceSquared(spawnOrigin) <= maxDistSq
+                p.getLocation(scratchPlayerLoc)
+                if (scratchPlayerLoc.distanceSquared(scratchMannequinLoc) <= followSq &&
+                    scratchPlayerLoc.distanceSquared(spawnOrigin) <= maxDistSq
                 ) {
                     candidates.add(p)
                 }
@@ -2322,18 +2437,20 @@ class ActiveHerobrineFight(
     }
 
     private fun faceLocation(targetLocation: Location) {
-        val eye = mannequin.location.add(0.0, 1.62, 0.0)
-        val dir = targetLocation.toVector().subtract(eye.toVector())
-        if (dir.lengthSquared() > 1e-4) {
-            val rotLoc = mannequin.location.setDirection(dir)
-            val yaw = rotLoc.yaw
-            val pitch = rotLoc.pitch.coerceIn(-45f, 45f)
+        mannequin.getLocation(scratchMannequinLoc)
+        val dx = targetLocation.x - scratchMannequinLoc.x
+        val dy = targetLocation.y - (scratchMannequinLoc.y + 1.62)
+        val dz = targetLocation.z - scratchMannequinLoc.z
+        val horizSq = dx * dx + dz * dz
+        if (horizSq + dy * dy > 1e-4) {
+            val yaw = Math.toDegrees(kotlin.math.atan2(-dx, dz)).toFloat()
+            val pitch = Math.toDegrees(-kotlin.math.atan2(dy, sqrt(horizSq))).toFloat().coerceIn(-45f, 45f)
             mannequin.setRotation(yaw, pitch)
-            sendHeadRotationIfChanged(yaw, pitch)
+            sendHeadRotationIfChanged(scratchMannequinLoc, yaw, pitch)
         }
     }
 
-    private fun sendHeadRotationIfChanged(yaw: Float, pitch: Float) {
+    private fun sendHeadRotationIfChanged(mLoc: Location, yaw: Float, pitch: Float) {
         if (!lastSentHeadYaw.isNaN() &&
             abs(yaw - lastSentHeadYaw) < 0.5f &&
             abs(pitch - lastSentHeadPitch) < 0.5f
@@ -2342,7 +2459,17 @@ class ActiveHerobrineFight(
         }
         lastSentHeadYaw = yaw
         lastSentHeadPitch = pitch
-        HerobrinePacketController.broadcastHeadRotation(mannequin.entityId, world.players, yaw, pitch)
+        HerobrinePacketController.broadcastHeadRotationNearby(
+            mannequin.entityId,
+            world,
+            mLoc.x,
+            mLoc.y,
+            mLoc.z,
+            4096.0,
+            yaw,
+            pitch,
+            scratchPlayerLoc
+        )
     }
 
     fun onKilledByPlayer(killer: Player?) {
@@ -2351,6 +2478,7 @@ class ActiveHerobrineFight(
 
     fun forceCleanup(killEntity: Boolean, removeTablistImmediately: Boolean = true) {
         isDeadOrRemoved = true
+        inPhaseSequence = false
         tasks.toList().forEach { it.cancel() }
         tasks.clear()
         lastGolemSwingTick.clear()
@@ -2371,7 +2499,7 @@ class ActiveHerobrineFight(
         activeSteves.forEach { if (it.mannequin.isValid) it.mannequin.remove() }
         activeSteves.clear()
 
-        world.entities.forEach { ent ->
+        for (ent in world.getEntitiesByClasses(Mannequin::class.java, Guardian::class.java, Trident::class.java)) {
             val pdc = ent.persistentDataContainer
             if (pdc.has(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE) ||
                 pdc.has(MobKeys.HEROBRINE_TRIDENT, PersistentDataType.BYTE)

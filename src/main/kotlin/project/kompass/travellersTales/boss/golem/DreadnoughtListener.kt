@@ -1,6 +1,7 @@
 package project.kompass.travellersTales.boss.golem
 
 import org.bukkit.Bukkit
+import org.bukkit.Material
 import org.bukkit.Particle
 import org.bukkit.Sound
 import org.bukkit.SoundCategory
@@ -44,6 +45,15 @@ class DreadnoughtListener(
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onStructureBlockPlace(event: BlockPlaceEvent) {
         val block = event.blockPlaced
+        val type = block.type
+        if (type != Material.BEACON &&
+            type != Material.IRON_BLOCK &&
+            type != Material.CARVED_PUMPKIN &&
+            type != Material.JACK_O_LANTERN &&
+            type != Material.PUMPKIN
+        ) {
+            return
+        }
         Bukkit.getScheduler().runTask(plugin, Runnable {
             manager.tryConstructFromBlockPlace(block)
         })
@@ -51,10 +61,11 @@ class DreadnoughtListener(
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun onDreadnoughtTargetLiving(event: EntityTargetLivingEntityEvent) {
+        if (event.entity !is IronGolem) return
         val fight = manager.getFight(event.entity) ?: return
         val target = event.target ?: return
 
-        if (target is Player || !fight.isHostileEnemy(target)) {
+        if (target is Player || !fight.isHostileEnemy(target) || !fight.canSeeTarget(target)) {
             event.isCancelled = true
             event.target = null
         }
@@ -62,10 +73,11 @@ class DreadnoughtListener(
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun onDreadnoughtTargetGeneral(event: EntityTargetEvent) {
+        if (event.entity !is IronGolem) return
         val fight = manager.getFight(event.entity) ?: return
         val target = event.target as? LivingEntity ?: return
 
-        if (target is Player || !fight.isHostileEnemy(target)) {
+        if (target is Player || !fight.isHostileEnemy(target) || !fight.canSeeTarget(target)) {
             event.isCancelled = true
             event.target = null
         }
@@ -74,6 +86,7 @@ class DreadnoughtListener(
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun onArrowHitDreadnought(event: ProjectileHitEvent) {
         val hitEntity = event.hitEntity ?: return
+        if (hitEntity !is IronGolem) return
         val fight = manager.getFight(hitEntity) ?: return
         val arrow = event.entity as? AbstractArrow ?: return
 
@@ -85,7 +98,9 @@ class DreadnoughtListener(
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     fun onDreadnoughtCombat(event: EntityDamageByEntityEvent) {
-        val attackerFight = manager.getFight(event.damager)
+        if (event.entity !is IronGolem && event.damager !is IronGolem) return
+
+        val attackerFight = if (event.damager is IronGolem) manager.getFight(event.damager) else null
         if (attackerFight != null) {
             val victim = event.entity as? LivingEntity ?: return
             if (victim is Player || !attackerFight.isHostileEnemy(victim)) {
@@ -96,6 +111,7 @@ class DreadnoughtListener(
             return
         }
 
+        if (event.entity !is IronGolem) return
         val damagedFight = manager.getFight(event.entity) ?: return
         val damager = event.damager
 
@@ -123,6 +139,15 @@ class DreadnoughtListener(
 
     private fun reflectArrowBack(golem: IronGolem, arrow: AbstractArrow) {
         try {
+            // Do not destroy a player's pickupable Trident when accidentally hitting a friendly Dreadnought
+            if (arrow is Trident && arrow.shooter is Player && arrow.pickupStatus == AbstractArrow.PickupStatus.ALLOWED) {
+                val loc = arrow.location
+                arrow.world.dropItemNaturally(loc, arrow.itemStack.clone())
+                arrow.world.playSound(loc, Sound.ITEM_SHIELD_BLOCK, SoundCategory.NEUTRAL, 1.5f, 1.2f)
+                arrow.world.spawnParticle(Particle.CRIT, loc, 10, 0.2, 0.2, 0.2, 0.1)
+                return
+            }
+
             val incomingVelocity = arrow.velocity
             val speed = incomingVelocity.length().coerceAtLeast(1.2)
             val shooter = arrow.shooter as? LivingEntity
@@ -208,11 +233,17 @@ class DreadnoughtListener(
         manager.unregisterGolem(golem.uniqueId)
 
         if (!fight.isDying) {
+            val gLoc = golem.location
+            for (p in golem.world.players) {
+                if (p.location.distanceSquared(gLoc) <= 4096.0) {
+                    plugin.travellerManager.deferNaturalBossesForThreeDays(p)
+                }
+            }
             event.drops.clear()
             event.drops.addAll(manager.generateDrops())
             event.droppedExp = 0
             if (manager.config.expLevelsDropped > 0) {
-                ExperienceUtil.spawnLevelOrbs(golem.location.add(0.0, 1.0, 0.0), manager.config.expLevelsDropped, orbCount = 10)
+                ExperienceUtil.spawnLevelOrbs(gLoc.add(0.0, 1.0, 0.0), manager.config.expLevelsDropped, orbCount = 10)
             }
         } else {
             event.drops.clear()

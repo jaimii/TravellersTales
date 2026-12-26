@@ -18,6 +18,10 @@ import org.bukkit.profile.PlayerTextures
 import org.bukkit.util.Vector
 import project.kompass.travellersTales.registry.MobKeys
 import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.floor
+import kotlin.math.sqrt
 
 class SteveMinionController(
     var mannequin: Mannequin,
@@ -28,6 +32,14 @@ class SteveMinionController(
     private var attackCooldownTicks: Int = if (isArcher) 32 else 16
     var stunnedUntilTick: Int = 0
         private set
+
+    private var lastSentYaw: Float = Float.NaN
+    private var lastSentPitch: Float = Float.NaN
+
+    // Reusable scratch locations to avoid per-tick allocations across up to 20 Steves
+    private val scratchMobLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchTargetLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchViewerLoc = Location(null, 0.0, 0.0, 0.0)
 
     fun isStunned(): Boolean = Bukkit.getCurrentTick() < stunnedUntilTick
 
@@ -51,38 +63,68 @@ class SteveMinionController(
     fun tick(target: LivingEntity) {
         if (!ensureLiveMannequin() || mannequin.isDead) return
         if (isStunned()) {
-            mannequin.world.spawnParticle(
-                Particle.CRIT,
-                mannequin.location.add(0.0, 1.9, 0.0),
-                2, 0.25, 0.1, 0.25, 0.02
-            )
+            if (Bukkit.getCurrentTick() % 3 == 0) {
+                mannequin.getLocation(scratchMobLoc)
+                scratchMobLoc.y += 1.9
+                mannequin.world.spawnParticle(Particle.CRIT, scratchMobLoc, 2, 0.25, 0.1, 0.25, 0.02)
+            }
             return
         }
 
         if (attackCooldownTicks > 0) attackCooldownTicks--
 
-        val mLoc = mannequin.location
-        val tLoc = target.location
+        val world = mannequin.world
+        mannequin.getLocation(scratchMobLoc)
+        target.getLocation(scratchTargetLoc)
 
-        val lookDir = target.eyeLocation.toVector().subtract(mLoc.clone().add(0.0, 1.62, 0.0).toVector())
-        if (lookDir.lengthSquared() > 1e-4) {
-            val rotLoc = mLoc.clone().setDirection(lookDir)
-            mannequin.setRotation(rotLoc.yaw, rotLoc.pitch.coerceIn(-45f, 45f))
-            HerobrinePacketController.broadcastHeadRotation(mannequin.entityId, mLoc.world.players, rotLoc.yaw, rotLoc.pitch)
+        val dx = scratchTargetLoc.x - scratchMobLoc.x
+        val dyEye = (scratchTargetLoc.y + target.eyeHeight) - (scratchMobLoc.y + 1.62)
+        val dz = scratchTargetLoc.z - scratchMobLoc.z
+        val distSq = dx * dx + dz * dz
+
+        if (distSq + dyEye * dyEye > 1e-4) {
+            val yaw = Math.toDegrees(atan2(-dx, dz)).toFloat()
+            val pitch = Math.toDegrees(-atan2(dyEye, sqrt(distSq))).toFloat().coerceIn(-45f, 45f)
+            mannequin.setRotation(yaw, pitch)
+
+            if (lastSentYaw.isNaN() || abs(yaw - lastSentYaw) >= 1.0f || abs(pitch - lastSentPitch) >= 1.0f) {
+                lastSentYaw = yaw
+                lastSentPitch = pitch
+                HerobrinePacketController.broadcastHeadRotationNearby(
+                    mannequin.entityId,
+                    world,
+                    scratchMobLoc.x,
+                    scratchMobLoc.y,
+                    scratchMobLoc.z,
+                    4096.0,
+                    yaw,
+                    pitch,
+                    scratchViewerLoc
+                )
+            }
         }
-
-        val flatDiff = tLoc.toVector().subtract(mLoc.toVector()).setY(0.0)
-        val distSq = flatDiff.lengthSquared()
 
         if (!isArcher) {
             // Melee Sword Steve
             if (distSq > 5.0) {
-                val moveDir = flatDiff.clone().normalize()
-                val ahead = mLoc.clone().add(moveDir).block
-                val jumpY = if (mannequin.isOnGround && ahead.type.isSolid && ahead.getRelative(0, 1, 0).isPassable) 0.42 else mannequin.velocity.y
-                mannequin.velocity = Vector(moveDir.x * 0.31, jumpY, moveDir.z * 0.31)
+                val invDist = 1.0 / sqrt(distSq)
+                val normX = dx * invDist
+                val normZ = dz * invDist
+                val aheadBx = floor(scratchMobLoc.x + normX).toInt()
+                val aheadBy = scratchMobLoc.blockY
+                val aheadBz = floor(scratchMobLoc.z + normZ).toInt()
+                val jumpY = if (mannequin.isOnGround &&
+                    world.isChunkLoaded(aheadBx shr 4, aheadBz shr 4) &&
+                    world.getBlockAt(aheadBx, aheadBy, aheadBz).type.isSolid &&
+                    world.getBlockAt(aheadBx, (aheadBy + 1).coerceAtMost(world.maxHeight - 1), aheadBz).isPassable
+                ) {
+                    0.42
+                } else {
+                    mannequin.velocity.y
+                }
+                mannequin.velocity = Vector(normX * 0.31, jumpY, normZ * 0.31)
             }
-            if (distSq <= 8.5 && kotlin.math.abs(tLoc.y - mLoc.y) <= 2.5 && attackCooldownTicks <= 0) {
+            if (distSq <= 8.5 && abs(scratchTargetLoc.y - scratchMobLoc.y) <= 2.5 && attackCooldownTicks <= 0) {
                 attackCooldownTicks = 18
                 mannequin.swingMainHand()
                 val source = DamageSource.builder(DamageType.MOB_ATTACK)
@@ -99,22 +141,22 @@ class SteveMinionController(
         } else {
             // Ranged Bow / Crossbow Steve
             if (distSq > 324.0) {
-                val moveDir = flatDiff.clone().normalize()
-                mannequin.velocity = Vector(moveDir.x * 0.26, mannequin.velocity.y, moveDir.z * 0.26)
-            } else if (distSq < 64.0) {
-                val backDir = mLoc.toVector().subtract(tLoc.toVector()).setY(0.0).normalize()
-                mannequin.velocity = Vector(backDir.x * 0.24, mannequin.velocity.y, backDir.z * 0.24)
+                val invDist = 1.0 / sqrt(distSq)
+                mannequin.velocity = Vector(dx * invDist * 0.26, mannequin.velocity.y, dz * invDist * 0.26)
+            } else if (distSq < 64.0 && distSq > 1e-4) {
+                val invDist = -1.0 / sqrt(distSq)
+                mannequin.velocity = Vector(dx * invDist * 0.24, mannequin.velocity.y, dz * invDist * 0.24)
             }
 
             if (distSq <= 900.0 && attackCooldownTicks <= 0) {
                 attackCooldownTicks = if (phaseTier >= 3) 28 else 45
                 mannequin.swingMainHand()
-                val eye = mLoc.clone().add(0.0, 1.6, 0.0)
+                val eye = scratchMobLoc.clone().add(0.0, 1.6, 0.0)
                 val arrowDir = target.eyeLocation.toVector().subtract(eye.toVector()).normalize()
                 val shootSound = if (phaseTier >= 3) Sound.ITEM_CROSSBOW_SHOOT else Sound.ENTITY_SKELETON_SHOOT
-                mLoc.world.playSound(eye, shootSound, SoundCategory.HOSTILE, 1.4f, 1.0f)
+                world.playSound(eye, shootSound, SoundCategory.HOSTILE, 1.4f, 1.0f)
 
-                mLoc.world.spawn(eye.add(arrowDir), Arrow::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM) { arrow ->
+                world.spawn(eye.add(arrowDir), Arrow::class.java, CreatureSpawnEvent.SpawnReason.CUSTOM) { arrow ->
                     arrow.shooter = mannequin
                     arrow.velocity = arrowDir.multiply(1.75)
                     arrow.damage = when (phaseTier) {
@@ -146,7 +188,6 @@ class SteveMinionController(
                 m.persistentDataContainer.set(MobKeys.HEROBRINE_MINION, PersistentDataType.BYTE, 1)
                 m.profile = steveProfile
 
-                // No display name or description above Steve minions
                 m.customName(null)
                 m.isCustomNameVisible = false
                 m.description = null

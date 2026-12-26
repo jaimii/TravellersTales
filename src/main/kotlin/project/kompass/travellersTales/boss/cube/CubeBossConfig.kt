@@ -45,13 +45,21 @@ data class CubeBossSettings(
             val defaultSlamP1 = if (type == CubeBossType.WORLD_SLIME) 4.0 else 8.0
             val defaultSlamP2 = defaultSlamP1 / 2.0
 
+            val barColor = BossBar.Color.entries.firstOrNull {
+                it.name.equals(barSec?.getString("color"), ignoreCase = true)
+            } ?: type.barColor
+
+            val barStyle = BossBar.Overlay.entries.firstOrNull {
+                it.name.equals(barSec?.getString("style"), ignoreCase = true)
+            } ?: BossBar.Overlay.NOTCHED_10
+
             val barSettings = BossBarSettings(
                 enabled = barSec?.getBoolean("enabled", true) ?: true,
                 title = barSec?.getString("title") ?: name,
                 phase2Title = barSec?.getString("phase-2-title") ?: splitName,
-                color = type.barColor,
-                phase2Color = type.barColor,
-                overlay = BossBar.Overlay.NOTCHED_10,
+                color = barColor,
+                phase2Color = barColor,
+                overlay = barStyle,
                 flags = if (barSec?.getBoolean("darken-sky", false) == true) setOf(BossBar.Flag.DARKEN_SCREEN) else emptySet(),
                 radius = barSec?.getDouble("radius", 64.0) ?: 64.0
             )

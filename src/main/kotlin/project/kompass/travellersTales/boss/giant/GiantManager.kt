@@ -18,6 +18,7 @@ import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.random.Random
@@ -78,13 +79,23 @@ class GiantManager(private val plugin: TravellersTales) {
         try {
             if (purpurFile.exists()) {
                 val yaml = YamlConfiguration.loadConfiguration(purpurFile)
-                yaml.set("world-settings.default.mobs.giant.have-ai", true)
-                yaml.set("world-settings.default.mobs.giant.have-hostile-ai", true)
-                yaml.set("world-settings.default.mobs.giant.movement-speed", config.movementSpeed)
-                yaml.set("world-settings.default.mobs.giant.attack-damage", config.attackDamage)
-                yaml.set("world-settings.default.mobs.giant.max-health", config.maxHealth)
-                yaml.set("world-settings.default.mobs.giant.step-height", 2.0)
-                yaml.save(purpurFile)
+                val base = "world-settings.default.mobs.giant"
+                val needsSave = !yaml.getBoolean("$base.have-ai", false) ||
+                        !yaml.getBoolean("$base.have-hostile-ai", false) ||
+                        yaml.getDouble("$base.movement-speed", -1.0) != config.movementSpeed ||
+                        yaml.getDouble("$base.attack-damage", -1.0) != config.attackDamage ||
+                        yaml.getDouble("$base.max-health", -1.0) != config.maxHealth ||
+                        yaml.getDouble("$base.step-height", -1.0) != 2.0
+
+                if (needsSave) {
+                    yaml.set("$base.have-ai", true)
+                    yaml.set("$base.have-hostile-ai", true)
+                    yaml.set("$base.movement-speed", config.movementSpeed)
+                    yaml.set("$base.attack-damage", config.attackDamage)
+                    yaml.set("$base.max-health", config.maxHealth)
+                    yaml.set("$base.step-height", 2.0)
+                    yaml.save(purpurFile)
+                }
             }
 
             for (world in Bukkit.getWorlds()) {
@@ -193,7 +204,6 @@ class GiantManager(private val plugin: TravellersTales) {
                 spawnedPlayersTonight.clear()
             }
 
-            // Pass 1: Collect eligible players with cheapest checks first
             val eligible = mutableListOf<Player>()
             for (player in players) {
                 if (player.isDead || (player.gameMode != GameMode.SURVIVAL && player.gameMode != GameMode.ADVENTURE)) continue
@@ -218,7 +228,6 @@ class GiantManager(private val plugin: TravellersTales) {
                 if (plugin.travellerManager.isDeferredByRecentBoss(player, currentDay)) continue
                 if (plugin.travellerManager.isPlayerEngagedOrDue(player)) continue
 
-                // If an active Giant is already nearby, share that Giant instead of spawning a second one
                 if (hasActiveGiantNear(world, px, pz)) {
                     spawnedPlayersTonight.add(pid)
                     applyThreeDayCooldown(player)
@@ -234,8 +243,6 @@ class GiantManager(private val plugin: TravellersTales) {
 
             if (eligible.isEmpty()) continue
 
-            // Pass 2: Group nearby eligible players (<= 64 blocks) into 1 Giant per cluster,
-            // while allowing multiple Giants across separate players/clusters
             for (anchorPlayer in eligible) {
                 if (anchorPlayer.uniqueId in spawnedPlayersTonight) continue
 
@@ -266,7 +273,6 @@ class GiantManager(private val plugin: TravellersTales) {
 
                 val spawnLoc = findSmartGiantSpawnLocation(searchCenter, cluster) ?: continue
 
-                // Mark every player in the cluster (and any other eligible player within 64 blocks of the spawn)
                 for (member in cluster) {
                     spawnedPlayersTonight.add(member.uniqueId)
                     applyThreeDayCooldown(member)
@@ -297,12 +303,11 @@ class GiantManager(private val plugin: TravellersTales) {
         repeat(12) {
             val angle = Random.nextDouble(0.0, 2.0 * PI)
             val dist = Random.nextDouble(32.0, 48.0)
-            val x = (centerLoc.x + cos(angle) * dist).toInt()
-            val z = (centerLoc.z + sin(angle) * dist).toInt()
+            val x = floor(centerLoc.x + cos(angle) * dist).toInt()
+            val z = floor(centerLoc.z + sin(angle) * dist).toInt()
 
             if (abs(x) <= safeHalf && abs(z) <= safeHalf) return@repeat
 
-            // Prevent spawning directly on top of another member of a close player group
             if (groupMembers.size > 1) {
                 var tooClose = false
                 for (member in groupMembers) {
@@ -354,11 +359,6 @@ class GiantManager(private val plugin: TravellersTales) {
         return true
     }
 
-    /**
-     * Heightmap-accelerated 7x13x7 clearance check:
-     * Skips any column where the O(1) chunk heightmap sits below [cy], turning ~637 block
-     * lookups on open terrain into ~5 solid-ground checks + 49 heightmap reads.
-     */
     private fun hasGiantClearance(world: World, cx: Int, cy: Int, cz: Int): Boolean {
         val baseBlock = world.getBlockAt(cx, cy - 1, cz)
         if (!baseBlock.type.isSolid || baseBlock.isLiquid) return false
@@ -379,7 +379,6 @@ class GiantManager(private val plugin: TravellersTales) {
             for (z in -3..3) {
                 val bz = cz + z
                 val colTopY = world.getHighestBlockYAt(bx, bz)
-                // Everything above colTopY is guaranteed air — skip entire column!
                 if (colTopY < cy) continue
 
                 val upperY = min(maxCheckY, colTopY)

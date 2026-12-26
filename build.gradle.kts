@@ -1,5 +1,5 @@
 plugins {
-    kotlin("jvm") version "2.4.21" // Latest stable Kotlin (use "2.5.0-Beta2" only if you need EAP features)
+    kotlin("jvm") version "2.4.21"
     id("com.gradleup.shadow") version "9.6.1"
     id("xyz.jpenilla.run-paper") version "3.1.0"
 }
@@ -49,7 +49,7 @@ dependencies {
                 "version" to project.version.toString(),
                 "description" to (project.description ?: "")
             )
-            inputs.properties(props) // Ensures Gradle re-runs this task when version/description changes
+            inputs.properties(props)
             filesMatching("plugin.yml") {
                 expand(props)
             }

@@ -14,11 +14,11 @@ import org.bukkit.potion.PotionEffectType
 import org.bukkit.scheduler.BukkitTask
 import org.bukkit.util.Vector
 import project.kompass.travellersTales.TravellersTales
+import project.kompass.travellersTales.listener.MobDropProtectionListener
 import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.BossKillTracker
 import project.kompass.travellersTales.util.ExperienceUtil
 import project.kompass.travellersTales.util.mm
-import project.kompass.travellersTales.listener.MobDropProtectionListener
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
@@ -34,6 +34,12 @@ class ActiveCubeBossFight(
     var settings: CubeBossSettings
 ) {
     private val tasks = HashSet<BukkitTask>()
+    private val minionIds = HashSet<UUID>()
+
+    // Reusable scratch locations for hot loops
+    private val scratchCubeLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchPlayerLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchLoc = Location(null, 0.0, 0.0, 0.0)
 
     // Cached immutable particle/block data to avoid per-tick allocations
     private val dustTransition: Particle.DustTransition = type.dustTransition
@@ -124,7 +130,6 @@ class ActiveCubeBossFight(
                         plugin.bossBarManager.createBossBar(live, bar)
                     }
                 } else {
-                    // Temporarily unloaded in an inactive chunk — clear transient slam flag, keep tracked
                     slammingCubes.remove(current.uniqueId)
                 }
             }
@@ -167,7 +172,6 @@ class ActiveCubeBossFight(
             cube.getAttribute(Attribute.KNOCKBACK_RESISTANCE)?.baseValue = if (currentPhase == 1) 0.75 else 0.45
             cube.getAttribute(Attribute.ATTACK_DAMAGE)?.baseValue = if (currentPhase == 1) 12.0 else 7.0
 
-            // Immune to fall damage
             cube.getAttribute(Attribute.SAFE_FALL_DISTANCE)?.baseValue = 1000.0
             cube.getAttribute(Attribute.FALL_DAMAGE_MULTIPLIER)?.baseValue = 0.0
         }
@@ -182,16 +186,17 @@ class ActiveCubeBossFight(
                 val cube = activeCubes[i]
                 if (!cube.isValid || cube.health <= 0.0) continue
 
-                val center = cube.location.add(0.0, cube.height * 0.5, 0.0)
+                cube.getLocation(scratchCubeLoc)
+                scratchCubeLoc.y += cube.height * 0.5
                 world.spawnParticle(
                     Particle.DUST_COLOR_TRANSITION,
-                    center,
+                    scratchCubeLoc,
                     4, cube.width * 0.4, cube.height * 0.4, cube.width * 0.4, 0.0,
                     dustTransition
                 )
                 world.spawnParticle(
                     type.accentParticle,
-                    center,
+                    scratchCubeLoc,
                     2, cube.width * 0.35, cube.height * 0.35, cube.width * 0.35, 0.02
                 )
             }
@@ -208,8 +213,9 @@ class ActiveCubeBossFight(
 
                 cube.persistentDataContainer.set(MobKeys.BOSS_CUSTOM_HEALTH, PersistentDataType.DOUBLE, cube.health)
 
+                cube.getLocation(scratchCubeLoc)
                 if (cube.world == spawnOrigin.world &&
-                    cube.location.distanceSquared(spawnOrigin) > settings.maxCombatDistanceSquared
+                    scratchCubeLoc.distanceSquared(spawnOrigin) > settings.maxCombatDistanceSquared
                 ) {
                     cube.teleport(spawnOrigin)
                 }
@@ -232,7 +238,9 @@ class ActiveCubeBossFight(
                 if (cube.uniqueId in slammingCubes) continue
 
                 val target = resolveTarget(cube) ?: continue
-                if (cube.location.distanceSquared(target.location) <= 1600.0) { // Within 40 blocks
+                cube.getLocation(scratchCubeLoc)
+                target.getLocation(scratchPlayerLoc)
+                if (scratchCubeLoc.distanceSquared(scratchPlayerLoc) <= 1600.0) { // Within 40 blocks
                     performSkyHighJumpSlam(cube, target)
                 }
             }
@@ -272,7 +280,6 @@ class ActiveCubeBossFight(
         world.spawnParticle(Particle.GUST_EMITTER_SMALL, launchOrigin, 3, 1.0, 0.2, 1.0, 0.0)
         world.spawnParticle(type.accentParticle, launchOrigin, 40, 1.2, 0.5, 1.2, 0.1)
 
-        // Launch very high into the air toward target
         val toTarget = target.location.toVector().subtract(launchOrigin.toVector()).setY(0.0)
         if (toTarget.lengthSquared() > 1e-4) toTarget.normalize()
         initialCube.velocity = Vector(toTarget.x * 0.75, 1.75, toTarget.z * 0.75)
@@ -289,27 +296,29 @@ class ActiveCubeBossFight(
                 return@runTimer
             }
 
-            // Mid-air particles
-            val cLoc = cube.location
-            world.spawnParticle(type.accentParticle, cLoc, 8, 0.8, 0.4, 0.8, 0.05)
-            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, cLoc, 6, 0.8, 0.4, 0.8, 0.0, dustTransition)
+            cube.getLocation(scratchCubeLoc)
+            world.spawnParticle(type.accentParticle, scratchCubeLoc, 8, 0.8, 0.4, 0.8, 0.05)
+            world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratchCubeLoc, 6, 0.8, 0.4, 0.8, 0.0, dustTransition)
 
-            // At apex (~22 ticks), steer above target and plunge straight down
             if (airborneTicks == 22 && !hasStartedPlunge) {
                 hasStartedPlunge = true
                 if (target.isValid && target.world == world) {
-                    val steer = target.location.toVector().subtract(cLoc.toVector()).setY(0.0)
+                    val steer = target.location.toVector().subtract(scratchCubeLoc.toVector()).setY(0.0)
                     if (steer.lengthSquared() > 1e-4) steer.normalize()
                     cube.velocity = Vector(steer.x * 0.55, -2.1, steer.z * 0.55)
                 } else {
                     cube.velocity = Vector(0.0, -2.1, 0.0)
                 }
-                world.playSound(cLoc, Sound.ENTITY_WARDEN_SONIC_CHARGE, SoundCategory.HOSTILE, 2.5f, 1.5f)
+                world.playSound(scratchCubeLoc, Sound.ENTITY_WARDEN_SONIC_CHARGE, SoundCategory.HOSTILE, 2.5f, 1.5f)
             }
 
-            // Detect ground impact after launch
+            val belowBx = scratchCubeLoc.blockX
+            val belowBy = (scratchCubeLoc.y - 0.4).toInt().coerceIn(world.minHeight, world.maxHeight - 1)
+            val belowBz = scratchCubeLoc.blockZ
             val groundedAfterPlunge = hasStartedPlunge && airborneTicks >= 25 &&
-                    (cube.isOnGround || (abs(cube.velocity.y) < 0.08 && !cLoc.clone().subtract(0.0, 0.4, 0.0).block.isPassable))
+                    (cube.isOnGround || (abs(cube.velocity.y) < 0.08 &&
+                            world.isChunkLoaded(belowBx shr 4, belowBz shr 4) &&
+                            !world.getBlockAt(belowBx, belowBy, belowBz).isPassable))
 
             if ((airborneTicks > 12 && cube.isOnGround) || groundedAfterPlunge) {
                 slammingCubes.remove(cubeId)
@@ -324,7 +333,6 @@ class ActiveCubeBossFight(
         val radius = settings.slamRadius // 8.0 blocks
         val damage = if (currentPhase == 1) settings.slamDamagePhase1 else settings.slamDamagePhase2
 
-        // Heavy Slam Sounds & Core Particles
         world.playSound(origin, Sound.ITEM_MACE_SMASH_GROUND_HEAVY, SoundCategory.HOSTILE, 3.5f, 0.7f)
         world.playSound(origin, Sound.ENTITY_GENERIC_EXPLODE, SoundCategory.HOSTILE, 2.5f, 0.75f)
         if (type == CubeBossType.WORLD_SLIME) {
@@ -338,27 +346,31 @@ class ActiveCubeBossFight(
         world.spawnParticle(Particle.DUST_PLUME, origin.clone().add(0.0, 0.2, 0.0), 90, 3.0, 0.3, 3.0, 0.06)
         world.spawnParticle(type.accentParticle, origin.clone().add(0.0, 0.8, 0.0), 100, 2.5, 0.8, 2.5, 0.15)
 
-        // Break foliage, turn grass into dirt, and (for Magma Core) ignite the ground
         terraformSlamArea(origin, radius.toInt())
 
-        // Expanding 8-Block Circular Particle Shockwave Rings
+        val ox = origin.x
+        val oy = origin.y + 0.25
+        val oz = origin.z
         for (wave in 1..4) {
             val r = (radius / 4.0) * wave
             runLater((wave * 2).toLong()) {
                 val points = (r * 10).toInt().coerceAtLeast(16)
+                scratchLoc.world = world
                 for (i in 0 until points) {
                     val angle = 2.0 * PI * i / points
-                    val pt = origin.clone().add(cos(angle) * r, 0.25, sin(angle) * r)
-                    world.spawnParticle(Particle.BLOCK, pt, 5, 0.2, 0.15, 0.2, 0.1, slamBlockData)
-                    world.spawnParticle(Particle.DUST_COLOR_TRANSITION, pt, 2, 0.15, 0.1, 0.15, 0.0, dustTransition)
+                    val px = ox + cos(angle) * r
+                    val pz = oz + sin(angle) * r
+                    scratchLoc.set(px, oy, pz)
+                    world.spawnParticle(Particle.BLOCK, scratchLoc, 5, 0.2, 0.15, 0.2, 0.1, slamBlockData)
+                    world.spawnParticle(Particle.DUST_COLOR_TRANSITION, scratchLoc, 2, 0.15, 0.1, 0.15, 0.0, dustTransition)
                     if (i % 2 == 0) {
-                        world.spawnParticle(type.accentParticle, pt.clone().add(0.0, 0.2, 0.0), 2, 0.1, 0.1, 0.1, 0.03)
+                        scratchLoc.y = oy + 0.2
+                        world.spawnParticle(type.accentParticle, scratchLoc, 2, 0.1, 0.1, 0.1, 0.03)
                     }
                 }
             }
         }
 
-        // Unshieldable, Armor-Ignoring Circular AoE Damage + Status Effect
         val radiusSq = radius * radius
         val unblockableSource = DamageSource.builder(DamageType.SONIC_BOOM)
             .withCausingEntity(cube)
@@ -372,8 +384,9 @@ class ActiveCubeBossFight(
                 return@forEach
             }
 
-            val dx = victim.location.x - origin.x
-            val dz = victim.location.z - origin.z
+            victim.getLocation(scratchPlayerLoc)
+            val dx = scratchPlayerLoc.x - ox
+            val dz = scratchPlayerLoc.z - oz
             if ((dx * dx + dz * dz) <= radiusSq) {
                 victim.damage(damage, unblockableSource)
 
@@ -385,7 +398,7 @@ class ActiveCubeBossFight(
                     victim.fireTicks = victim.fireTicks.coerceAtLeast(settings.debuffDurationTicks)
                 }
 
-                val pushDir = victim.location.toVector().subtract(origin.toVector()).setY(0.0)
+                val pushDir = Vector(dx, 0.0, dz)
                 if (pushDir.lengthSquared() > 1e-4) pushDir.normalize()
                 victim.velocity = victim.velocity.add(pushDir.multiply(0.75).setY(0.5))
             }
@@ -406,7 +419,6 @@ class ActiveCubeBossFight(
                 if ((x * x + z * z) > radiusSq) continue
                 val bz = cz + z
 
-                // Prevent synchronous chunk loads on border slams
                 if (!world.isChunkLoaded(bx shr 4, bz shr 4)) continue
 
                 for (dy in -2..1) {
@@ -463,7 +475,6 @@ class ActiveCubeBossFight(
 
     fun handleCubeDeath(deadCube: AbstractCubeMob) {
         refreshLiveCubes()
-        // Only remove the dead cube (or any loaded cube at <= 0 HP, NOT merely unloaded twins!)
         activeCubes.removeIf { it.uniqueId == deadCube.uniqueId || (it.isValid && it.health <= 0.0) }
         slammingCubes.remove(deadCube.uniqueId)
         plugin.bossBarManager.unregisterById(deadCube.uniqueId)
@@ -471,7 +482,6 @@ class ActiveCubeBossFight(
         val deathLoc = deadCube.location.clone()
 
         if (currentPhase == 1) {
-            // Transition to Phase 2: Cut into TWO weaker twins with 100 HP each
             currentPhase = 2
             world.playSound(deathLoc, Sound.ENTITY_SLIME_SQUISH, SoundCategory.HOSTILE, 3.0f, 0.5f)
             world.playSound(deathLoc, Sound.ENTITY_ZOMBIE_VILLAGER_CURE, SoundCategory.HOSTILE, 2.0f, 0.8f)
@@ -499,10 +509,8 @@ class ActiveCubeBossFight(
             return
         }
 
-        // Phase 2 Twin Death: Spawn normal slimes/magma cubes bursting outward
         spawnNormalMinions(deathLoc, count = 5, size = 2)
 
-        // When BOTH Phase 2 twins are dead, drop the Special Boots & configured EXP!
         if (activeCubes.isEmpty()) {
             completeFightAndDropRewards(deathLoc, deadCube.killer)
         }
@@ -514,11 +522,12 @@ class ActiveCubeBossFight(
             val angle = (2.0 * PI * i / count) + Random.nextDouble(-0.3, 0.3)
             val launchVec = Vector(cos(angle) * 0.45, 0.45, sin(angle) * 0.45)
 
-            world.spawn(spawnLoc, type.entityClass, CreatureSpawnEvent.SpawnReason.CUSTOM) { minion ->
-                minion.persistentDataContainer.set(MobKeys.CUBE_BOSS_MINION, PersistentDataType.BYTE, 1)
-                minion.size = size
-                minion.velocity = launchVec
+            val minion = world.spawn(spawnLoc, type.entityClass, CreatureSpawnEvent.SpawnReason.CUSTOM) { m ->
+                m.persistentDataContainer.set(MobKeys.CUBE_BOSS_MINION, PersistentDataType.BYTE, 1)
+                m.size = size
+                m.velocity = launchVec
             }
+            minionIds.add(minion.uniqueId)
         }
     }
 
@@ -529,8 +538,16 @@ class ActiveCubeBossFight(
 
         val participants = HashSet<Player>()
         killer?.let { participants.add(it) }
-        participants.addAll(finalLocation.getNearbyPlayers(64.0))
-        participants.forEach { BossKillTracker.recordBossKill(it, type.mobId) }
+        for (p in world.players) {
+            p.getLocation(scratchPlayerLoc)
+            if (scratchPlayerLoc.distanceSquared(finalLocation) <= 4096.0) { // 64^2
+                participants.add(p)
+            }
+        }
+        participants.forEach {
+            BossKillTracker.recordBossKill(it, type.mobId)
+            plugin.travellerManager.deferNaturalBossesForThreeDays(it)
+        }
 
         val dropLoc = finalLocation.clone().add(0.0, 0.8, 0.0)
         world.playSound(dropLoc, Sound.UI_TOAST_CHALLENGE_COMPLETE, SoundCategory.PLAYERS, 1.5f, 1.0f)
@@ -543,7 +560,6 @@ class ActiveCubeBossFight(
             dustTransition
         )
 
-        // Drop Special Boss Boots (Bouncy Boots or Magma Core Boots)
         val boots = plugin.cubeBossManager.createSpecialBoots(type)
         world.dropItemNaturally(dropLoc, boots) { item ->
             item.isGlowing = true
@@ -551,7 +567,6 @@ class ActiveCubeBossFight(
             item.velocity = Vector(0.0, 0.35, 0.0)
         }
 
-        // Drop configured EXP (50 Levels)
         ExperienceUtil.spawnLevelOrbs(dropLoc, settings.expLevelsDropped, orbCount = 15)
         plugin.cubeBossManager.unregisterFight(this)
     }
@@ -570,7 +585,12 @@ class ActiveCubeBossFight(
         activeCubes.clear()
         slammingCubes.clear()
 
-        for (minion in world.getEntitiesByClass(type.entityClass)) {
+        for (minionId in minionIds) {
+            Bukkit.getEntity(minionId)?.remove()
+        }
+        minionIds.clear()
+
+        for (minion in spawnOrigin.getNearbyEntitiesByType(type.entityClass, settings.maxCombatDistance + 32.0)) {
             if (minion.persistentDataContainer.has(MobKeys.CUBE_BOSS_MINION, PersistentDataType.BYTE)) {
                 minion.remove()
             }
@@ -585,7 +605,7 @@ class ActiveCubeBossFight(
             return current
         }
 
-        val cubeLoc = cube.location
+        cube.getLocation(scratchCubeLoc)
         val followRangeSq = settings.followRange * settings.followRange
         var nearest: Player? = null
         var bestDistSq = followRangeSq
@@ -594,7 +614,8 @@ class ActiveCubeBossFight(
             if (player.isDead || (player.gameMode != GameMode.SURVIVAL && player.gameMode != GameMode.ADVENTURE)) {
                 continue
             }
-            val distSq = player.location.distanceSquared(cubeLoc)
+            player.getLocation(scratchPlayerLoc)
+            val distSq = scratchPlayerLoc.distanceSquared(scratchCubeLoc)
             if (distSq <= bestDistSq) {
                 bestDistSq = distSq
                 nearest = player

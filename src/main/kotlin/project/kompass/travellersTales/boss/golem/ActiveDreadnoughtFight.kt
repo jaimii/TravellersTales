@@ -12,9 +12,9 @@ import org.bukkit.potion.PotionEffectType
 import org.bukkit.scheduler.BukkitTask
 import org.bukkit.util.Vector
 import project.kompass.travellersTales.TravellersTales
+import project.kompass.travellersTales.listener.MobDropProtectionListener
 import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.mm
-import project.kompass.travellersTales.listener.MobDropProtectionListener
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.cos
@@ -32,6 +32,11 @@ class ActiveDreadnoughtFight(
     private val tasks = HashSet<BukkitTask>()
     private var patrolAnchor: Location = golem.location.clone()
 
+    // Reusable scratch locations for 1-tick & 20-tick loops
+    private val scratchGolemLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchTargetLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchPlayerLoc = Location(null, 0.0, 0.0, 0.0)
+
     var isDying: Boolean = false
         private set
     private var isCleanedUp: Boolean = false
@@ -40,9 +45,10 @@ class ActiveDreadnoughtFight(
     private var lastBashMillis: Long = 0L
     private var fastAttackCooldownTicks: Int = 0
 
-    // Performance target cache
+    // Performance target cache & line-of-sight timeout
     private var cachedTarget: LivingEntity? = null
     private var targetScanCooldownTicks: Int = 0
+    private var lostSightTicks: Int = 0
 
     // Beacon Energy Particle Palette
     private val beaconCyanColor = Color.fromRGB(0, 245, 255)
@@ -68,9 +74,6 @@ class ActiveDreadnoughtFight(
         }
     }
 
-    /**
-     * Updates the live IronGolem entity reference after a chunk unload/reload.
-     */
     fun rebindGolem(loadedGolem: IronGolem) {
         this.golem = loadedGolem
         if (!isDying) {
@@ -118,7 +121,6 @@ class ActiveDreadnoughtFight(
         golem.getAttribute(Attribute.STEP_HEIGHT)?.baseValue = 1.5
         golem.getAttribute(Attribute.SAFE_FALL_DISTANCE)?.baseValue = 100.0
 
-        // Permanent self-regeneration (ambient = true, particles = false)
         if (!isDying) {
             golem.addPotionEffect(
                 PotionEffect(PotionEffectType.REGENERATION, PotionEffect.INFINITE_DURATION, 0, true, false, false)
@@ -138,14 +140,12 @@ class ActiveDreadnoughtFight(
         world.playSound(origin, Sound.BLOCK_BEACON_POWER_SELECT, SoundCategory.NEUTRAL, 3.0f, 1.2f)
         world.spawnParticle(Particle.FLASH, coreLoc, 2, 0.0, 0.0, 0.0, 0.0, beaconCyanColor)
 
-        // Vertical Beacon Sky-Beam shooting 24 blocks upward
         for (y in 0..24) {
             val beamPt = origin.clone().add(0.0, y.toDouble(), 0.0)
             world.spawnParticle(Particle.END_ROD, beamPt, 4, 0.15, 0.3, 0.15, 0.02)
             world.spawnParticle(Particle.DUST_COLOR_TRANSITION, beamPt, 6, 0.25, 0.3, 0.25, 0.0, beaconCyanGold)
         }
 
-        // 30-Tick (1.5s) Beacon Core Power-Up Rings
         var tick = 0
         var introTask: BukkitTask? = null
         introTask = runTimer(1L, 1L) {
@@ -170,73 +170,96 @@ class ActiveDreadnoughtFight(
     }
 
     // ========================================================================
-    // CORE LOOPS: FASTER ATTACK SPEED, BEACON HUM, 16x16 GOLEM HEAL & SMASH AI
+    // CORE LOOPS: LINE-OF-SIGHT TARGETING, FAST ATTACKS, HEAL AURA & SMASH AI
     // ========================================================================
 
     private fun scheduleCoreLoops() {
-        // 1-Tick Loop: Rapid Attack Cadence with Cached Target System
+        // 1-Tick Loop: Rapid Attack Cadence with Cached Visible Target System
         runTimer(1L, 1L) {
             if (isDying || isPerformingSmash) return@runTimer
             if (!ensureLiveGolem() || golem.health <= 0.0) return@runTimer
 
-            // Always disallow targeting players
             if (golem.target is Player) {
                 golem.target = null
             }
 
             if (fastAttackCooldownTicks > 0) fastAttackCooldownTicks--
 
-            // Validate existing cached target
+            golem.getLocation(scratchGolemLoc)
             val followSq = config.followRange * config.followRange
             val target = cachedTarget
             if (target == null || !target.isValid || target.isDead || !isHostileEnemy(target) ||
-                target.world != world ||
-                target.location.distanceSquared(golem.location) > followSq
+                target.world != world
             ) {
                 cachedTarget = null
+                lostSightTicks = 0
+            } else {
+                target.getLocation(scratchTargetLoc)
+                if (scratchTargetLoc.distanceSquared(scratchGolemLoc) > followSq) {
+                    cachedTarget = null
+                    lostSightTicks = 0
+                }
             }
 
-            // Perform nearby entity lookup every 15 ticks when a new target is needed
             if (cachedTarget == null) {
                 if (targetScanCooldownTicks > 0) {
                     targetScanCooldownTicks--
                 } else {
                     targetScanCooldownTicks = 15
                     cachedTarget = resolveHostileTarget()
+                    lostSightTicks = 0
                     if (cachedTarget != null) {
                         golem.target = cachedTarget
+                    } else if (golem.target != null) {
+                        golem.target = null
                     }
                 }
             }
 
-            // Execute rapid melee cadence against cached target
             val current = cachedTarget ?: return@runTimer
-            val distSq = golem.location.distanceSquared(current.location)
-            if (distSq <= 14.0 && fastAttackCooldownTicks <= 0) {
+            current.getLocation(scratchTargetLoc)
+            val distSq = scratchGolemLoc.distanceSquared(scratchTargetLoc)
+            if (distSq <= 14.0 && fastAttackCooldownTicks <= 0 && canSeeTarget(current)) {
                 fastAttackCooldownTicks = config.attackCadenceTicks // 12 ticks
                 golem.swingMainHand()
                 golem.attack(current)
             }
         }
 
-        // 20-Tick (1s) Loop: MaxCombatDistance (256.0), Health Sync, Pursuit & SmashMech Trigger
+        // 20-Tick (1s) Loop: MaxCombatDistance, Health Sync, Line-of-Sight Timeout, Pursuit & SmashMech
         runTimer(20L, 20L) {
             if (isDying || isPerformingSmash) return@runTimer
             if (!ensureLiveGolem() || golem.health <= 0.0) return@runTimer
 
             golem.persistentDataContainer.set(MobKeys.BOSS_CUSTOM_HEALTH, PersistentDataType.DOUBLE, golem.health)
 
+            golem.getLocation(scratchGolemLoc)
             if (golem.world == patrolAnchor.world &&
-                golem.location.distanceSquared(patrolAnchor) > config.maxCombatDistanceSquared
+                scratchGolemLoc.distanceSquared(patrolAnchor) > config.maxCombatDistanceSquared
             ) {
                 golem.teleport(patrolAnchor)
+                golem.getLocation(scratchGolemLoc)
             }
 
-            // Reuse cached target populated by the 1-tick scanner to avoid redundant entity queries
             val target = cachedTarget ?: return@runTimer
+
+            if (!canSeeTarget(target)) {
+                lostSightTicks += 20
+                if (lostSightTicks >= 60) {
+                    cachedTarget = null
+                    lostSightTicks = 0
+                    if (golem.target == target) {
+                        golem.target = null
+                    }
+                    golem.pathfinder.stopPathfinding()
+                }
+                return@runTimer
+            }
+            lostSightTicks = 0
             golem.target = target
 
-            val distSq = golem.location.distanceSquared(target.location)
+            target.getLocation(scratchTargetLoc)
+            val distSq = scratchGolemLoc.distanceSquared(scratchTargetLoc)
             if (distSq > 9.0) {
                 golem.pathfinder.moveTo(target, 1.15)
             }
@@ -264,7 +287,6 @@ class ActiveDreadnoughtFight(
                 )
             }
 
-            // Heal all other Iron Golems within a 16x16 radius
             val r = config.healAuraRadius
             for (allyGolem in golem.location.getNearbyEntitiesByType(IronGolem::class.java, r, r, r)) {
                 if (allyGolem == golem || !allyGolem.isValid || allyGolem.health <= 0.0) continue
@@ -284,6 +306,25 @@ class ActiveDreadnoughtFight(
     // GRAB-AND-SLAM ATTACK (SmashMech) WITH BOOSTED Y-KNOCKBACK
     // ========================================================================
 
+    private fun isBossInInvulnerableAnimation(target: LivingEntity): Boolean {
+        return when (target) {
+            is EnderDragon -> true
+            is Wither -> plugin.witherManager.activeFight?.let {
+                it.witherId == target.uniqueId && (it.inIntro || it.inMidpoint)
+            } ?: false
+            is Warden -> plugin.wardenManager.getFight(target)?.let {
+                it.isTransitionInvulnerable || it.isDying
+            } ?: false
+            is Giant -> plugin.giantManager.getFight(target)?.let {
+                it.isCrawlingOut || it.isDying
+            } ?: false
+            is Mannequin -> plugin.herobrineManager.getFight(target)?.let {
+                it.currentPhase == 0 || it.isFloatingInvulnerable || it.isDyingAnimation
+            } ?: false
+            else -> false
+        }
+    }
+
     private fun triggerGrabAndSlamAttack(target: LivingEntity) {
         isPerformingSmash = true
 
@@ -301,19 +342,10 @@ class ActiveDreadnoughtFight(
                 return@runLater
             }
 
-            val grabTarget = if (target.isValid && !target.isDead) target else resolveHostileTarget()
-            if (grabTarget == null) {
+            val grabTarget = if (target.isValid && !target.isDead && canSeeTarget(target)) target else resolveHostileTarget()
+            if (grabTarget == null || isBossInInvulnerableAnimation(grabTarget)) {
                 isPerformingSmash = false
                 return@runLater
-            }
-
-            // Do not yank Herobrine out of Phase 0, invulnerable float, or his death ascension
-            if (grabTarget is Mannequin) {
-                val hbFight = plugin.herobrineManager.getFight(grabTarget)
-                if (hbFight != null && (hbFight.currentPhase == 0 || hbFight.isFloatingInvulnerable || hbFight.isDyingAnimation)) {
-                    isPerformingSmash = false
-                    return@runLater
-                }
             }
 
             golem.swingMainHand()
@@ -381,7 +413,7 @@ class ActiveDreadnoughtFight(
 
         if (grabbedTarget.isValid && !grabbedTarget.isDead) {
             grabbedTarget.teleport(slamOrigin)
-            grabbedTarget.damage(config.smashPrimaryDamage, pierceSource) // 50.0 damage
+            grabbedTarget.damage(config.smashPrimaryDamage, pierceSource)
             grabbedTarget.velocity = Vector(0.0, 0.85, 0.0)
         }
 
@@ -411,11 +443,10 @@ class ActiveDreadnoughtFight(
             }
         }
 
-        // Hostile-Only AoE Damage (10.0 armor-ignoring) & Boosted Upward Throw (Y = 1.55) within 8 blocks
         val radiusSq = maxR * maxR
         slamOrigin.getNearbyLivingEntities(maxR, 5.0, maxR).forEach { entity ->
             if (entity == golem || entity == grabbedTarget) return@forEach
-            if (!isHostileEnemy(entity)) return@forEach
+            if (!isHostileEnemy(entity) || !canSeeTarget(entity)) return@forEach
 
             val dx = entity.location.x - slamOrigin.x
             val dz = entity.location.z - slamOrigin.z
@@ -482,7 +513,6 @@ class ActiveDreadnoughtFight(
         cancelAllTasks()
         plugin.bossBarManager.unregisterById(golemId)
 
-        // Strip Regeneration and all active potion effects immediately
         golem.clearActivePotionEffects()
         golem.health = 1.0
         golem.setAI(false)
@@ -496,7 +526,6 @@ class ActiveDreadnoughtFight(
         var deathTask: BukkitTask? = null
         deathTask = runTimer(1L, 1L) {
             tick++
-            // If the chunk unloads mid-death-animation or 40 ticks complete, finish climax & removal immediately
             if (!ensureLiveGolem() || tick >= 40) {
                 cancelTask(deathTask)
                 if (golem.isValid) {
@@ -528,6 +557,13 @@ class ActiveDreadnoughtFight(
     private fun detonateBeaconCoreClimax(coreLoc: Location) {
         try {
             val targetWorld = coreLoc.world ?: world
+            for (p in targetWorld.players) {
+                p.getLocation(scratchPlayerLoc)
+                if (scratchPlayerLoc.distanceSquared(coreLoc) <= 4096.0) { // 64^2
+                    plugin.travellerManager.deferNaturalBossesForThreeDays(p)
+                }
+            }
+
             targetWorld.playSound(coreLoc, Sound.BLOCK_BEACON_DEACTIVATE, SoundCategory.NEUTRAL, 3.5f, 0.55f)
             targetWorld.playSound(coreLoc, Sound.BLOCK_GLASS_BREAK, SoundCategory.BLOCKS, 3.0f, 0.7f)
             targetWorld.playSound(coreLoc, Sound.ENTITY_IRON_GOLEM_DEATH, SoundCategory.NEUTRAL, 2.5f, 0.8f)
@@ -552,11 +588,17 @@ class ActiveDreadnoughtFight(
     }
 
     // ========================================================================
-    // HOSTILE TARGETING & CLEANUP HELPERS
+    // HOSTILE TARGETING, LINE-OF-SIGHT & CLEANUP HELPERS
     // ========================================================================
+
+    fun canSeeTarget(target: LivingEntity): Boolean {
+        if (!golem.isValid || !target.isValid || golem.world != target.world) return false
+        return golem.hasLineOfSight(target)
+    }
 
     fun isHostileEnemy(entity: LivingEntity): Boolean {
         if (entity == golem) return false
+        if (entity is EnderDragon) return false
         if (entity is Mannequin) {
             val pdc = entity.persistentDataContainer
             if (pdc.get(MobKeys.MOB_ID, PersistentDataType.STRING) == "herobrine") {
@@ -577,13 +619,16 @@ class ActiveDreadnoughtFight(
 
     private fun resolveHostileTarget(): LivingEntity? {
         val current = golem.target
-        if (current != null && current.isValid && !current.isDead && isHostileEnemy(current)) {
+        if (current != null && current.isValid && !current.isDead && isHostileEnemy(current) && canSeeTarget(current)) {
             return current
         }
+
         val gLoc = golem.location
-        return gLoc.getNearbyLivingEntities(config.followRange)
+        val candidates = gLoc.getNearbyLivingEntities(config.followRange)
             .filter { !it.isDead && isHostileEnemy(it) }
-            .minByOrNull { it.location.distanceSquared(gLoc) }
+            .sortedBy { it.location.distanceSquared(gLoc) }
+
+        return candidates.firstOrNull { canSeeTarget(it) }
     }
 
     fun onDeath() {

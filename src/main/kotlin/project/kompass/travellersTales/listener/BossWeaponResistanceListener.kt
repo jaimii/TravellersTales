@@ -13,6 +13,7 @@ import org.bukkit.event.entity.EntityDamageByEntityEvent
 import org.bukkit.persistence.PersistentDataType
 import project.kompass.travellersTales.TravellersTales
 import project.kompass.travellersTales.registry.MobKeys
+import java.util.EnumSet
 
 class BossWeaponResistanceListener(private val plugin: TravellersTales) : Listener {
 
@@ -23,6 +24,8 @@ class BossWeaponResistanceListener(private val plugin: TravellersTales) : Listen
     var damageMultiplier: Double = 0.25
         private set
 
+    private var spearMaterials: Set<Material> = EnumSet.noneOf(Material::class.java)
+
     init {
         reloadConfig()
     }
@@ -32,6 +35,10 @@ class BossWeaponResistanceListener(private val plugin: TravellersTales) : Listen
         enabled = sec?.getBoolean("enabled", true) ?: true
         onlyCustomBosses = sec?.getBoolean("only-bosses", false) ?: false
         damageMultiplier = (sec?.getDouble("damage-multiplier", 0.25) ?: 0.25).coerceIn(0.0, 1.0)
+
+        val spears = EnumSet.noneOf(Material::class.java)
+        spears.addAll(Tag.ITEMS_SPEARS.values)
+        spearMaterials = spears
     }
 
     @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)
@@ -60,30 +67,25 @@ class BossWeaponResistanceListener(private val plugin: TravellersTales) : Listen
         }
 
         // 2. Check attacking weapon or arrow source weapon
-        val damager = event.damager
-        when (damager) {
+        when (val damager = event.damager) {
             is LivingEntity -> {
                 val eq = damager.equipment ?: return false
                 val mainHand = eq.itemInMainHand.type
                 val offHand = eq.itemInOffHand.type
 
-                if (mainHand == Material.MACE || isSpear(mainHand) || isSpear(offHand)) {
+                if (mainHand == Material.MACE || mainHand in spearMaterials || offHand in spearMaterials) {
                     return true
                 }
             }
 
             is AbstractArrow -> {
                 val weaponMat = damager.weapon?.type ?: return false
-                if (weaponMat == Material.MACE || isSpear(weaponMat)) {
+                if (weaponMat == Material.MACE || weaponMat in spearMaterials) {
                     return true
                 }
             }
         }
 
         return false
-    }
-
-    private fun isSpear(material: Material): Boolean {
-        return Tag.ITEMS_SPEARS.isTagged(material)
     }
 }

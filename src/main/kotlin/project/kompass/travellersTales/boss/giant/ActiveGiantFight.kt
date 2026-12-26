@@ -13,15 +13,19 @@ import org.bukkit.persistence.PersistentDataType
 import org.bukkit.scheduler.BukkitTask
 import org.bukkit.util.Vector
 import project.kompass.travellersTales.TravellersTales
+import project.kompass.travellersTales.listener.MobDropProtectionListener
 import project.kompass.travellersTales.registry.MobKeys
+import project.kompass.travellersTales.util.BossKillTracker
 import project.kompass.travellersTales.util.ExperienceUtil
 import project.kompass.travellersTales.util.mm
-import project.kompass.travellersTales.listener.MobDropProtectionListener
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 class ActiveGiantFight(
@@ -34,6 +38,11 @@ class ActiveGiantFight(
     val world: World = giant.world
     private val tasks = HashSet<BukkitTask>()
     private val spawnOrigin: Location = giant.location.clone()
+
+    // Reusable scratch locations
+    private val scratchGiantLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchTargetLoc = Location(null, 0.0, 0.0, 0.0)
+    private val scratchPlayerLoc = Location(null, 0.0, 0.0, 0.0)
 
     var isCrawlingOut: Boolean = true
         private set
@@ -158,8 +167,9 @@ class ActiveGiantFight(
         runTimer(20L, 20L) {
             if (!giant.isValid || giant.health <= 0.0 || isCrawlingOut || isDying) return@runTimer
 
+            giant.getLocation(scratchGiantLoc)
             val maxDistSq = config.maxCombatDistance * config.maxCombatDistance
-            if (giant.location.distanceSquared(spawnOrigin) > maxDistSq) {
+            if (scratchGiantLoc.distanceSquared(spawnOrigin) > maxDistSq) {
                 giant.teleport(spawnOrigin)
             }
         }
@@ -169,31 +179,32 @@ class ActiveGiantFight(
         val target = resolveTarget() ?: return
         giant.target = target
 
-        val gLoc = giant.location
-        val tLoc = target.location
-        val dx = tLoc.x - gLoc.x
-        val dy = tLoc.y - gLoc.y
-        val dz = tLoc.z - gLoc.z
+        giant.getLocation(scratchGiantLoc)
+        target.getLocation(scratchTargetLoc)
+        val dx = scratchTargetLoc.x - scratchGiantLoc.x
+        val dy = scratchTargetLoc.y - scratchGiantLoc.y
+        val dz = scratchTargetLoc.z - scratchGiantLoc.z
         val distSq = dx * dx + dz * dz
 
         if (distSq > 0.01) {
-            val dirLoc = gLoc.clone().setDirection(Vector(dx, dy, dz))
-            giant.setRotation(dirLoc.yaw, dirLoc.pitch.coerceIn(-30f, 30f))
+            val yaw = Math.toDegrees(atan2(-dx, dz)).toFloat()
+            val pitch = Math.toDegrees(-atan2(dy, sqrt(distSq))).toFloat().coerceIn(-30f, 30f)
+            giant.setRotation(yaw, pitch)
         }
 
         if (distSq > 12.0 && giant.isOnGround) {
-            val invDist = 1.0 / kotlin.math.sqrt(distSq)
+            val invDist = 1.0 / sqrt(distSq)
             val normX = dx * invDist
             val normZ = dz * invDist
             val stepSpeed = (config.movementSpeed * 0.45).coerceAtMost(0.38)
             val currentVel = giant.velocity
 
-            val aheadX = (gLoc.x + normX * 2.5).toInt()
-            val aheadY = gLoc.blockY
-            val aheadZ = (gLoc.z + normZ * 2.5).toInt()
+            val aheadX = floor(scratchGiantLoc.x + normX * 2.5).toInt()
+            val aheadY = scratchGiantLoc.blockY
+            val aheadZ = floor(scratchGiantLoc.z + normZ * 2.5).toInt()
             val yVel = if (world.isChunkLoaded(aheadX shr 4, aheadZ shr 4)) {
                 val aheadBlock = world.getBlockAt(aheadX, aheadY, aheadZ)
-                if (aheadBlock.type.isSolid && world.getBlockAt(aheadX, aheadY + 2, aheadZ).isPassable) {
+                if (aheadBlock.type.isSolid && world.getBlockAt(aheadX, (aheadY + 2).coerceAtMost(world.maxHeight - 1), aheadZ).isPassable) {
                     0.42
                 } else {
                     currentVel.y
@@ -208,7 +219,7 @@ class ActiveGiantFight(
         if (distSq <= 23.0 && abs(dy) <= 6.5 && meleeCooldownTicks <= 0) {
             meleeCooldownTicks = 25
             giant.swingMainHand()
-            world.playSound(gLoc, Sound.ENTITY_ZOMBIE_ATTACK_IRON_DOOR, SoundCategory.HOSTILE, 2.0f, 0.6f)
+            world.playSound(scratchGiantLoc, Sound.ENTITY_ZOMBIE_ATTACK_IRON_DOOR, SoundCategory.HOSTILE, 2.0f, 0.6f)
             val dmgSource = DamageSource.builder(DamageType.MOB_ATTACK)
                 .withCausingEntity(giant)
                 .withDirectEntity(giant)
@@ -218,12 +229,11 @@ class ActiveGiantFight(
     }
 
     private fun tickFoliageAndGrassTrample() {
-        val currentLoc = giant.location
-        val cx = currentLoc.blockX
-        val cy = currentLoc.blockY
-        val cz = currentLoc.blockZ
+        giant.getLocation(scratchGiantLoc)
+        val cx = scratchGiantLoc.blockX
+        val cy = scratchGiantLoc.blockY
+        val cz = scratchGiantLoc.blockZ
 
-        // Early-exit before any block lookups if the Giant has not stepped onto a new block
         if (cx == lastTrampleBlockX && cy == lastTrampleBlockY && cz == lastTrampleBlockZ) {
             return
         }
@@ -280,12 +290,24 @@ class ActiveGiantFight(
                 type == Material.SWEET_BERRY_BUSH
     }
 
-    fun triggerBloodyDeathAnimation() {
+    fun triggerBloodyDeathAnimation(killer: Player? = null) {
         if (isDying) return
         isDying = true
 
         cancelAllTasks()
         plugin.bossBarManager.unregisterEntity(giant)
+
+        // Record boss kill once cleanly for participants within 64 blocks
+        val participants = HashSet<Player>()
+        killer?.let { participants.add(it) }
+        giant.getLocation(scratchGiantLoc)
+        for (p in world.players) {
+            p.getLocation(scratchPlayerLoc)
+            if (scratchPlayerLoc.distanceSquared(scratchGiantLoc) <= 4096.0) {
+                participants.add(p)
+            }
+        }
+        participants.forEach { BossKillTracker.recordBossKill(it, "giant") }
 
         giant.health = 1.0
         giant.setAI(false)
@@ -445,14 +467,15 @@ class ActiveGiantFight(
         }
 
         targetScanCooldownTicks = 10
-        val gLoc = giant.location
+        giant.getLocation(scratchGiantLoc)
         val followSq = config.followRange * config.followRange
         var nearest: Player? = null
         var bestDistSq = followSq
 
         for (p in world.players) {
             if (!isValidPlayer(p)) continue
-            val dSq = p.location.distanceSquared(gLoc)
+            p.getLocation(scratchPlayerLoc)
+            val dSq = scratchPlayerLoc.distanceSquared(scratchGiantLoc)
             if (dSq <= bestDistSq) {
                 bestDistSq = dSq
                 nearest = p

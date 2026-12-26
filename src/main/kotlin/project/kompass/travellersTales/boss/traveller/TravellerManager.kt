@@ -9,14 +9,17 @@ import org.bukkit.entity.Player
 import org.bukkit.event.entity.CreatureSpawnEvent
 import org.bukkit.inventory.ItemStack
 import org.bukkit.persistence.PersistentDataType
+import org.bukkit.scheduler.BukkitTask
 import project.kompass.travellersTales.TravellersTales
 import project.kompass.travellersTales.registry.MobKeys
 import project.kompass.travellersTales.util.BiomeValidator
 import project.kompass.travellersTales.util.mm
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.sin
 import kotlin.random.Random
 
@@ -27,11 +30,12 @@ class TravellerManager(private val plugin: TravellersTales) {
 
     val skinUtil: TravellerSkinUtil = TravellerSkinUtil(plugin)
     val activeFights = HashMap<UUID, ActiveTravellerFight>()
-    private val lastActivityMillis = HashMap<UUID, Long>()
+    private val lastActivityMillis = ConcurrentHashMap<UUID, Long>()
     private val deferredToDay = HashMap<UUID, Long>()
     private val lastHuntedTimestampByPlayer = HashMap<UUID, Long>()
     private val dragonKilledCache = HashSet<UUID>()
     private var lastSpawnedNightDay: Long = -1L
+    private var nightTask: BukkitTask? = null
 
     private val dragonAdvancementKey = NamespacedKey.minecraft("end/kill_dragon")
     private var cachedDragonAdvancement: Advancement? = null
@@ -41,7 +45,7 @@ class TravellerManager(private val plugin: TravellersTales) {
         skinUtil.init()
         cachedDragonAdvancement = Bukkit.getAdvancement(dragonAdvancementKey)
 
-        Bukkit.getScheduler().runTaskTimer(plugin, Runnable {
+        nightTask = Bukkit.getScheduler().runTaskTimer(plugin, Runnable {
             if (!config.enabled) return@Runnable
             checkNightQueueAndSpawn()
         }, 200L, 200L)
@@ -185,7 +189,6 @@ class TravellerManager(private val plugin: TravellersTales) {
             if (player.isDead || (player.gameMode != GameMode.SURVIVAL && player.gameMode != GameMode.ADVENTURE)) continue
             val pid = player.uniqueId
 
-            // Cheapest O(1) checks first
             val targetDay = deferredToDay[pid]
             if (targetDay != null && currentDay < targetDay) continue
             if (plugin.giantManager.isPlayerEngagedOrSpawnedTonight(player)) continue
@@ -211,7 +214,6 @@ class TravellerManager(private val plugin: TravellersTales) {
 
         if (viablePlayers.isEmpty()) return
 
-        // Round-robin cycling: prioritize least-recently-hunted player first, then longest sleepless
         viablePlayers.sortWith(
             compareBy<Player> { lastHuntedTimestampByPlayer[it.uniqueId] ?: 0L }
                 .thenByDescending { it.getStatistic(Statistic.TIME_SINCE_REST) }
@@ -272,8 +274,8 @@ class TravellerManager(private val plugin: TravellersTales) {
         repeat(16) {
             val angle = Random.nextDouble(0.0, 2.0 * PI)
             val dist = Random.nextDouble(32.0, 48.0)
-            val x = (playerLoc.x + cos(angle) * dist).toInt()
-            val z = (playerLoc.z + sin(angle) * dist).toInt()
+            val x = floor(playerLoc.x + cos(angle) * dist).toInt()
+            val z = floor(playerLoc.z + sin(angle) * dist).toInt()
 
             if (isOverworld && abs(x) <= 250 && abs(z) <= 250) return@repeat
             if (!world.isChunkLoaded(x shr 4, z shr 4)) return@repeat
@@ -406,6 +408,8 @@ class TravellerManager(private val plugin: TravellersTales) {
     }
 
     fun shutdown() {
+        nightTask?.cancel()
+        nightTask = null
         runFixRoutine()
         skinUtil.close()
     }

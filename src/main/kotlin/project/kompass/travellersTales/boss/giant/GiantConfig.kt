@@ -47,11 +47,19 @@ data class GiantConfig(
                 rawBarTitle
             }
 
+            val barColor = BossBar.Color.entries.firstOrNull {
+                it.name.equals(barSec?.getString("color"), ignoreCase = true)
+            } ?: BossBar.Color.GREEN
+
+            val barStyle = BossBar.Overlay.entries.firstOrNull {
+                it.name.equals(barSec?.getString("style"), ignoreCase = true)
+            } ?: BossBar.Overlay.PROGRESS
+
             val barSettings = BossBarSettings(
                 enabled = barSec?.getBoolean("enabled", true) ?: true,
                 title = barTitle,
-                color = BossBar.Color.GREEN,
-                overlay = BossBar.Overlay.PROGRESS,
+                color = barColor,
+                overlay = barStyle,
                 flags = if (barSec?.getBoolean("darken-sky", true) != false) setOf(BossBar.Flag.DARKEN_SCREEN) else emptySet(),
                 radius = barSec?.getDouble("radius", 64.0) ?: 64.0
             )

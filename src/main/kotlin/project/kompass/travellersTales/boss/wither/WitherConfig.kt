@@ -44,10 +44,16 @@ data class WitherConfig(
     companion object {
         fun load(config: FileConfiguration): WitherConfig {
             val sec = config.getConfigurationSection("wither")
+            val rawHitCap = if (sec?.contains("max-single-hit-damage") == true) {
+                sec.getDouble("max-single-hit-damage", 50.0)
+            } else {
+                sec?.getConfigurationSection("burst-counter")?.getDouble("tier-1-damage", 50.0) ?: 50.0
+            }
+
             return WitherConfig(
                 enabled = sec?.getBoolean("enabled", true) ?: true,
                 maxHealth = (sec?.getDouble("max-health", 1000.0) ?: 1000.0).coerceAtLeast(100.0),
-                maxSingleHitDamage = (sec?.getDouble("max-single-hit-damage", 50.0) ?: 50.0).coerceAtLeast(10.0),
+                maxSingleHitDamage = rawHitCap.coerceAtLeast(10.0),
                 followRange = sec?.getDouble("follow-range", 64.0) ?: 64.0,
                 maxCombatDistance = sec?.getDouble("max-combat-distance", 256.0) ?: 256.0,
                 expLevelsDropped = (sec?.getInt("exp-levels-dropped", 200) ?: 200).coerceAtLeast(0),

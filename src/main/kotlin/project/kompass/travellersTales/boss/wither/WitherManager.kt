@@ -8,6 +8,7 @@ import org.bukkit.inventory.ItemStack
 import org.bukkit.potion.PotionEffectType
 import org.bukkit.util.Vector
 import project.kompass.travellersTales.TravellersTales
+import project.kompass.travellersTales.listener.MobDropProtectionListener
 import project.kompass.travellersTales.util.mm
 
 class WitherManager(private val plugin: TravellersTales) {
@@ -55,10 +56,12 @@ class WitherManager(private val plugin: TravellersTales) {
 
         world.dropItem(loc, ItemStack(Material.WITHER_SKELETON_SKULL, 3)) {
             it.setInvulnerable(true)
+            MobDropProtectionListener.protectDrop(it)
             it.velocity = Vector(0.0, 0.45, 0.0)
         }
         world.dropItem(loc, ItemStack(Material.SOUL_SAND, 4)) {
             it.setInvulnerable(true)
+            MobDropProtectionListener.protectDrop(it)
             it.velocity = Vector(0.0, 0.35, 0.0)
         }
 
